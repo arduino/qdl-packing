@@ -40,12 +40,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: packing
 
       - name: Checkout linux-msm/qdl repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ env.REPO_NAME }}
           ref: ${{ env.REPO_REF }}
@@ -73,7 +73,7 @@ jobs:
                     -C package qdl LICENSE README.md
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           if-no-files-found: error
           name: ${{ env.ARTIFACT_NAME }}_${{ matrix.config.os }}_${{ matrix.config.arch }}
@@ -106,12 +106,12 @@ jobs:
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: packing
 
       - name: Checkout linux-msm/qdl repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ env.REPO_NAME }}
           ref: ${{ env.REPO_REF }}
@@ -135,7 +135,7 @@ jobs:
                     -C package qdl LICENSE README.md
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           if-no-files-found: error
           name: ${{ env.ARTIFACT_NAME }}_${{ matrix.config.os }}_${{ matrix.config.arch }}
@@ -153,11 +153,13 @@ jobs:
           - os: Windows
             arch: 64bit
             runner: windows-latest
-            msystem: MINGW64
+            msystem: UCRT64
           - os: Windows
             arch: 32bit
             runner: windows-latest
             msystem: MINGW32
+            # MSYS2 has no replacement for the deprecated 32-bit environment.
+            suppress-deprecation-warnings: msystem-mingw32
           - os: Windows
             arch: ARM64
             runner: windows-11-arm
@@ -172,16 +174,17 @@ jobs:
         with:
           msystem: ${{ matrix.config.msystem }}
           update: true
+          suppress-deprecation-warnings: ${{ matrix.config.suppress-deprecation-warnings }}
           install: make curl tar
           pacboy: toolchain:p cmake:p meson:p ninja:p pkgconf:p zlib:p
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: packing
 
       - name: Checkout linux-msm/qdl repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ env.REPO_NAME }}
           ref: ${{ env.REPO_REF }}
@@ -205,7 +208,7 @@ jobs:
                     -C package qdl.exe LICENSE README.md
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           if-no-files-found: error
           name: ${{ env.ARTIFACT_NAME }}_${{ matrix.config.os }}_${{ matrix.config.arch }}
@@ -228,13 +231,13 @@ jobs:
 
     steps:
       - name: Checkout repository 
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up temporary directory for notarization
         run: mkdir -p ${{ env.DIST_DIR }}/notarize_temp
 
       - name: Download macOS artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ env.ARTIFACT_NAME }}_${{ matrix.config.os }}_${{ matrix.config.arch }}
           path: ${{ env.DIST_DIR }}/notarize_temp
@@ -289,7 +292,7 @@ jobs:
           mv ${{ env.PROJECT_NAME }}_${{ env.REPO_REF }}-${{ github.run_number }}_${{ matrix.config.os }}_${{ matrix.config.arch }}.tar.gz ../
 
       - name: Upload notarized macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           if-no-files-found: error
           name: ${{ env.ARTIFACT_NAME }}_${{ matrix.config.os }}_${{ matrix.config.arch }}
@@ -304,12 +307,12 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Download artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: ${{ env.ARTIFACT_NAME }}*
           path: ${{ env.DIST_DIR }}
