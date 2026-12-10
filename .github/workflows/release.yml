@@ -158,8 +158,6 @@ jobs:
             arch: 32bit
             runner: windows-latest
             msystem: MINGW32
-            # MSYS2 has no replacement for the deprecated 32-bit environment.
-            suppress-deprecation-warnings: msystem-mingw32
           - os: Windows
             arch: ARM64
             runner: windows-11-arm
@@ -174,7 +172,6 @@ jobs:
         with:
           msystem: ${{ matrix.config.msystem }}
           update: true
-          suppress-deprecation-warnings: ${{ matrix.config.suppress-deprecation-warnings }}
           install: make curl tar
           pacboy: toolchain:p cmake:p meson:p ninja:p pkgconf:p zlib:p
 
