@@ -2,7 +2,6 @@
 
 This repository contains the release pipeline to build [qdl](https://github.com/linux-msm/qdl) statically on multiple platforms:
 - Linux 64bit
-- Linux 32bit
 - Linux ARM64
 - MacOS 64bit
 - MacOS ARM64

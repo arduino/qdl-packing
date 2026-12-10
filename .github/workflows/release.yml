@@ -30,10 +30,6 @@ jobs:
             runner: ubuntu-24.04
             platform: linux/amd64
           - os: Linux
-            arch: 32bit
-            runner: ubuntu-24.04
-            platform: linux/386
-          - os: Linux
             arch: ARM64
             runner: ubuntu-24.04-arm
             platform: linux/arm64
