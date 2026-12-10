@@ -1,0 +1,196 @@
+#!/bin/sh
+# Build qdl with static dependencies, so that the result is one self-contained binary.
+#
+# Usage: build.sh <qdl-source-dir> <work-dir>
+#
+# The script downloads and builds zlib, libusb, libxml2 and libzip as static libraries
+# in <work-dir>/deps, then builds qdl in <work-dir>/qdl-build.
+# On Windows (MSYS2) the static zlib from the MSYS2 environment is used.
+#
+# Environment variables:
+#   QDL_VERSION  Version string to embed in qdl (default: from git describe).
+#
+# Required tools: a C compiler, make, cmake, meson, ninja, pkg-config, curl, tar.
+
+set -eu
+
+ZLIB_VERSION=1.4
+ZLIB_SHA256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
+LIBUSB_VERSION=1.0.30
+LIBUSB_SHA256=fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf
+LIBXML2_VERSION=2.15.4
+LIBXML2_SHA256=98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821
+LIBZIP_VERSION=1.12.1
+LIBZIP_SHA256=c40062022a1963c80573d48f6070792297cecd7c6bffe3aefcac0d8b9bee8913
+
+if [ $# -ne 2 ]; then
+  echo "Usage: $0 <qdl-source-dir> <work-dir>" >&2
+  exit 1
+fi
+
+case "$(uname -s)" in
+  Linux) HOST_OS=linux ;;
+  Darwin) HOST_OS=macos ;;
+  MINGW* | CLANG* | UCRT* | MSYS*) HOST_OS=windows ;;
+  *)
+    echo "Unsupported host OS: $(uname -s)" >&2
+    exit 1
+    ;;
+esac
+
+QDL_SRC=$(cd "$1" && pwd)
+mkdir -p "$2"
+WORK_DIR=$(cd "$2" && pwd)
+if [ "$HOST_OS" = windows ]; then
+  # Use "C:/..." paths: native Windows tools (meson, pkgconf, gcc) do not understand MSYS2 "/c/..." paths.
+  QDL_SRC=$(cygpath -m "$QDL_SRC")
+  WORK_DIR=$(cygpath -m "$WORK_DIR")
+fi
+PREFIX="$WORK_DIR/deps"
+SRC_DIR="$WORK_DIR/src"
+QDL_BUILD="$WORK_DIR/qdl-build"
+
+if command -v nproc >/dev/null 2>&1; then
+  JOBS=$(nproc)
+else
+  JOBS=$(sysctl -n hw.ncpu)
+fi
+
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d ' ' -f 1
+  else
+    shasum -a 256 "$1" | cut -d ' ' -f 1
+  fi
+}
+
+# fetch <url> <sha256>: download, verify and extract a source tarball in $SRC_DIR.
+fetch() {
+  archive=$(basename "$1")
+  (
+    # Use relative paths: tar reads "C:/..." as a remote host.
+    cd "$SRC_DIR"
+    curl -fsSL --retry 3 -o "$archive" "$1"
+    actual=$(sha256 "$archive")
+    if [ "$actual" != "$2" ]; then
+      echo "Checksum mismatch for $archive: expected $2, got $actual" >&2
+      exit 1
+    fi
+    tar -xf "$archive"
+  )
+}
+
+cmake_build() {
+  src="$1"
+  shift
+  cmake -S "$src" -B "$src/build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_PREFIX_PATH="$PREFIX" \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DBUILD_SHARED_LIBS=OFF \
+    "$@"
+  cmake --build "$src/build" --parallel "$JOBS"
+  cmake --install "$src/build"
+}
+
+rm -rf "$SRC_DIR" "$PREFIX" "$QDL_BUILD"
+mkdir -p "$SRC_DIR" "$PREFIX"
+
+if [ "$HOST_OS" = windows ]; then
+  # MSYS2 converts a POSIX path list to a Windows one when it starts a native program.
+  export PKG_CONFIG_PATH="$(cygpath -u "$PREFIX")/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+else
+  # Use only the libraries built here, never the ones installed on the host.
+  export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+
+  fetch "https://github.com/madler/zlib/releases/download/v$ZLIB_VERSION/zlib-$ZLIB_VERSION.tar.gz" "$ZLIB_SHA256"
+  (
+    cd "$SRC_DIR/zlib-$ZLIB_VERSION"
+    CFLAGS="${CFLAGS:-} -O2 -fPIC" ./configure --static --prefix="$PREFIX" --libdir="$PREFIX/lib"
+    make -j"$JOBS"
+    make install
+  )
+fi
+
+fetch "https://github.com/libusb/libusb/releases/download/v$LIBUSB_VERSION/libusb-$LIBUSB_VERSION.tar.bz2" "$LIBUSB_SHA256"
+(
+  cd "$SRC_DIR/libusb-$LIBUSB_VERSION"
+  ./configure --prefix="$PREFIX" --libdir="$PREFIX/lib" --enable-static --disable-shared --with-pic \
+    --disable-udev --disable-examples-build --disable-tests-build
+  make -j"$JOBS"
+  make install
+)
+
+fetch "https://download.gnome.org/sources/libxml2/${LIBXML2_VERSION%.*}/libxml2-$LIBXML2_VERSION.tar.xz" "$LIBXML2_SHA256"
+cmake_build "$SRC_DIR/libxml2-$LIBXML2_VERSION" \
+  -DLIBXML2_WITH_ICONV=OFF \
+  -DLIBXML2_WITH_ICU=OFF \
+  -DLIBXML2_WITH_ZLIB=OFF \
+  -DLIBXML2_WITH_PYTHON=OFF \
+  -DLIBXML2_WITH_PROGRAMS=OFF \
+  -DLIBXML2_WITH_TESTS=OFF \
+  -DLIBXML2_WITH_DOCS=OFF
+
+fetch "https://github.com/nih-at/libzip/releases/download/v$LIBZIP_VERSION/libzip-$LIBZIP_VERSION.tar.xz" "$LIBZIP_SHA256"
+cmake_build "$SRC_DIR/libzip-$LIBZIP_VERSION" \
+  -DENABLE_COMMONCRYPTO=OFF \
+  -DENABLE_GNUTLS=OFF \
+  -DENABLE_MBEDTLS=OFF \
+  -DENABLE_OPENSSL=OFF \
+  -DENABLE_WINDOWS_CRYPTO=OFF \
+  -DENABLE_BZIP2=OFF \
+  -DENABLE_LZMA=OFF \
+  -DENABLE_ZSTD=OFF \
+  -DBUILD_TOOLS=OFF \
+  -DBUILD_REGRESS=OFF \
+  -DBUILD_OSSFUZZ=OFF \
+  -DBUILD_EXAMPLES=OFF \
+  -DBUILD_DOC=OFF
+
+LINK_ARGS=""
+if [ "$HOST_OS" != macos ]; then
+  # macOS does not support fully static executables: there, only system libraries stay dynamic.
+  LINK_ARGS="-static"
+fi
+
+meson setup "$QDL_BUILD" "$QDL_SRC" \
+  -Dbuildtype=release \
+  -Doptimization=2 \
+  -Dstrip=true \
+  -Dprefer_static=true \
+  -Dc_link_args="$LINK_ARGS" \
+  -Dzip-container=enabled \
+  -Dtests=disabled \
+  -Dnbdkit=disabled \
+  -Dudev=disabled \
+  -DVERSION="${QDL_VERSION:-}"
+meson compile -C "$QDL_BUILD"
+
+# Make sure that the binary does not depend on non-system shared libraries.
+case "$HOST_OS" in
+  linux)
+    if readelf -d "$QDL_BUILD/qdl" | grep -q NEEDED; then
+      readelf -d "$QDL_BUILD/qdl"
+      echo "qdl is not statically linked" >&2
+      exit 1
+    fi
+    ;;
+  macos)
+    otool -L "$QDL_BUILD/qdl"
+    if otool -L "$QDL_BUILD/qdl" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
+      echo "qdl depends on non-system libraries" >&2
+      exit 1
+    fi
+    ;;
+  windows)
+    objdump -p "$QDL_BUILD/qdl.exe" | grep 'DLL Name'
+    if objdump -p "$QDL_BUILD/qdl.exe" | grep 'DLL Name' | grep -iE 'lib|zlib|zip|xml|usb|pthread|gcc|c\+\+'; then
+      echo "qdl depends on non-system DLLs" >&2
+      exit 1
+    fi
+    ;;
+esac
+
+"$QDL_BUILD/qdl" --version

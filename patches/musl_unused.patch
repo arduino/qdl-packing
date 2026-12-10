@@ -1,0 +1,13 @@
+diff --git a/include/qdl.h b/include/qdl.h
+index 59c2fb4..866fed6 100644
+--- a/include/qdl.h
++++ b/include/qdl.h
+@@ -12,6 +12,8 @@
+ #endif
+ 
+ #include <stdbool.h>
++/* musl uses "__unused" as a field name in struct stat: include it before the macro below. */
++#include <sys/stat.h>
+ 
+ #include "patch.h"
+ #include "program.h"
