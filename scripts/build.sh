@@ -66,14 +66,18 @@ sha256() {
 
 # fetch <url> <sha256>: download, verify and extract a source tarball in $SRC_DIR.
 fetch() {
-  archive="$SRC_DIR/$(basename "$1")"
-  curl -fsSL --retry 3 -o "$archive" "$1"
-  actual=$(sha256 "$archive")
-  if [ "$actual" != "$2" ]; then
-    echo "Checksum mismatch for $archive: expected $2, got $actual" >&2
-    exit 1
-  fi
-  tar -xf "$archive" -C "$SRC_DIR"
+  archive=$(basename "$1")
+  (
+    # Use relative paths: tar reads "C:/..." as a remote host.
+    cd "$SRC_DIR"
+    curl -fsSL --retry 3 -o "$archive" "$1"
+    actual=$(sha256 "$archive")
+    if [ "$actual" != "$2" ]; then
+      echo "Checksum mismatch for $archive: expected $2, got $actual" >&2
+      exit 1
+    fi
+    tar -xf "$archive"
+  )
 }
 
 cmake_build() {

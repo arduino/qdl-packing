@@ -22,6 +22,7 @@ jobs:
     permissions:
       contents: read
     strategy:
+      fail-fast: false
       matrix:
         config:
           - os: Linux
@@ -57,7 +58,7 @@ jobs:
             -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
             -e QDL_VERSION=${{ env.REPO_REF }} \
             alpine:3.22 sh -c '
-              apk add --no-cache build-base linux-headers cmake meson samurai pkgconf curl tar xz &&
+              apk add --no-cache bash build-base linux-headers cmake meson samurai pkgconf curl tar xz &&
               packing/scripts/build.sh ${{ env.PROJECT_NAME }} build'
 
       - name: Package
@@ -80,6 +81,7 @@ jobs:
     permissions:
       contents: read
     strategy:
+      fail-fast: false
       matrix:
         config:
           - os: macOS
@@ -133,6 +135,7 @@ jobs:
     permissions:
       contents: read
     strategy:
+      fail-fast: false
       matrix:
         config:
           - os: Windows
