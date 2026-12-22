@@ -3,6 +3,7 @@ name: release
 env:
   PROJECT_NAME: qdl
   REPO_NAME: linux-msm/qdl
+  # TODO: bump to the next upstream release (after v2.9.1) before merging, it includes the __unused musl fix.
   REPO_REF: v2.9.1
   DIST_DIR: dist
   ARTIFACT_NAME: dist
@@ -46,10 +47,6 @@ jobs:
           repository: ${{ env.REPO_NAME }}
           ref: ${{ env.REPO_REF }}
           path: ${{ env.PROJECT_NAME }}
-
-      - name: Apply patches
-        working-directory: ${{ env.PROJECT_NAME }}
-        run: git apply -v ../packing/patches/*.patch
 
       # Alpine (musl) supplies a libc that can be linked statically, so the binary runs on all distributions.
       - name: Build
@@ -112,10 +109,6 @@ jobs:
           repository: ${{ env.REPO_NAME }}
           ref: ${{ env.REPO_REF }}
           path: ${{ env.PROJECT_NAME }}
-
-      - name: Apply patches
-        working-directory: ${{ env.PROJECT_NAME }}
-        run: git apply -v ../packing/patches/*.patch
 
       - name: Build
         run: packing/scripts/build.sh ${{ env.PROJECT_NAME }} build
@@ -182,11 +175,6 @@ jobs:
           repository: ${{ env.REPO_NAME }}
           ref: ${{ env.REPO_REF }}
           path: ${{ env.PROJECT_NAME }}
-
-      - name: Apply patches
-        working-directory: ${{ env.PROJECT_NAME }}
-        shell: bash
-        run: git apply -v ../packing/patches/*.patch
 
       - name: Build
         run: packing/scripts/build.sh ${{ env.PROJECT_NAME }} build
