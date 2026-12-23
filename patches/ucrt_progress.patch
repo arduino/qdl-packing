@@ -1,0 +1,32 @@
+diff --git a/src/ux.c b/src/ux.c
+index 3f8437d..369902c 100644
+--- a/src/ux.c
++++ b/src/ux.c
+@@ -773,6 +773,7 @@ void ux_progress(const char *fmt, unsigned int value, unsigned int max, ...)
+ 	char task_name[32];
+ 	float percent;
+ 	va_list ap;
++	int len;
+ 
+ 	/* Don't print progress is window is too narrow, or if stdout is redirected */
+ 	if (ux_width < 30 || ux_silenced())
+@@ -800,13 +801,13 @@ void ux_progress(const char *fmt, unsigned int value, unsigned int max, ...)
+ 	bars = percent * bar_length;
+ 	dashes = bar_length - bars;
+ 
+-	printf("%-20.20s [%s%.*s%s%.*s] %1.2f%%%n\r", task_name,
+-	       on, bars, progress_hashes, off,
+-	       dashes, progress_dashes,
+-	       percent * 100,
+-	       &ux_cur_line_length);
++	len = printf("%-20.20s [%s%.*s%s%.*s] %1.2f%%", task_name,
++		     on, bars, progress_hashes, off,
++		     dashes, progress_dashes,
++		     percent * 100);
++	putchar('\r');
+ 	/* Only count what takes up columns, so clearing never wraps the line */
+-	ux_cur_line_length -= strlen(on) + strlen(off);
++	ux_cur_line_length = len > 0 ? len - strlen(on) - strlen(off) : 0;
+ 	fflush(stdout);
+ 
+ 	gettimeofday(&last_progress_update, NULL);
