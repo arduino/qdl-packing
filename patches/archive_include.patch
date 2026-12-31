@@ -1,0 +1,2061 @@
+From 38933d6386f530581ec344d5435a26468f2e9f2a Mon Sep 17 00:00:00 2001
+From: William Bright <william.bright@imd-tec.com>
+Date: Thu, 12 Mar 2026 15:36:39 +0000
+Subject: [PATCH 1/5] qdl: allow multiple include directories
+
+Yocto builds spread the generated binaries across three deploy
+folders, but QDL only searches a single include directory besides
+the one holding the XML, so not every file can be found.
+
+Allow -i to be given more than once. The directories are kept in a
+list on qdl_opts, so there is no fixed limit on how many can be
+passed. Program and read XML entries, as well as files referenced
+from flashmap and contents descriptions, are resolved against the
+include directories in command-line order and the first match wins.
+
+Signed-off-by: William Bright <william.bright@imd-tec.com>
+---
+ include/qdl.h                   |  5 ++++
+ src/cli.c                       | 21 +++++++++++--
+ src/cli.h                       |  5 +++-
+ src/contents.c                  |  4 +--
+ src/contents.h                  |  2 +-
+ src/flashmap.c                  | 52 +++++++++++++++++++--------------
+ src/flashmap.h                  |  2 +-
+ src/program.c                   | 25 +++++++++-------
+ src/program.h                   |  6 ++--
+ src/qdl.c                       | 22 +++++++-------
+ src/read.c                      | 10 +++++--
+ src/read.h                      |  2 +-
+ tests/test_cli.c                |  5 ++--
+ tests/test_contents_selectors.c |  4 +--
+ tests/test_contents_xml.c       |  4 +--
+ tests/test_flashmap.c           |  5 ++--
+ tests/test_op_loaders.c         |  6 ++--
+ tests/test_program_load_xml.c   | 20 +++++++++----
+ 18 files changed, 129 insertions(+), 71 deletions(-)
+
+diff --git a/include/qdl.h b/include/qdl.h
+index 59c2fb4..b775549 100644
+--- a/include/qdl.h
++++ b/include/qdl.h
+@@ -225,6 +225,11 @@ const char *encode_storage_type(enum qdl_storage_type storage);
+ int decode_sahara_config(struct sahara_image *blob, struct sahara_image *images,
+ 			 struct contents_filter *contents_filter);
+ 
++struct qdl_incdir {
++	const char *path;
++	struct list_head node;
++};
++
+ extern bool qdl_debug;
+ 
+ #endif
+diff --git a/src/cli.c b/src/cli.c
+index 7ae53e8..82a85c3 100644
+--- a/src/cli.c
++++ b/src/cli.c
+@@ -47,7 +47,7 @@ void print_usage(FILE *out)
+ 	usage_opt(out, " ", "-f, --allow-missing", "\t\tAllow skipping of missing files during flashing");
+ 	usage_opt(out, " ", "-s, --storage=T", "\t\tSet target storage type T: <emmc|nand|nvme|spinor|ufs>");
+ 	usage_opt(out, " ", "-l, --finalize-provisioning", "\tProvision the target storage");
+-	usage_opt(out, " ", "-i, --include=T", "\t\tSet an optional folder T to search for files");
++	usage_opt(out, " ", "-i, --include=T", "\t\tAdd a folder T to search for files, may be repeated");
+ 	usage_opt(out, " ", "-S, --serial=T",
+ 		  "\t\t\tSelect target by serial number T (e.g. <0AA94EFD>, case-insensitive)");
+ 	usage_opt(out, " ", "-u, --out-chunk-size=T", "\t\tOverride chunk size for transaction with T");
+@@ -84,6 +84,15 @@ void print_usage(FILE *out)
+ 	fprintf(out, "         %s flash installer.zip::layout1/ufs\n", ux_progname());
+ }
+ 
++void qdl_free_opts(struct qdl_opts *opts)
++{
++	struct qdl_incdir *incdir, *next;
++
++	list_for_each_entry_safe(incdir, next, &opts->incdirs, node)
++		free(incdir);
++	list_init(&opts->incdirs);
++}
++
+ /*
+  * qdl_take_color_option() - strip --color[=WHEN] from @argv and apply it
+  *
+@@ -167,6 +176,7 @@ int qdl_parse_args(int argc, char **argv, struct qdl_opts *opts)
+ 		{"help", no_argument, 0, 'h'},
+ 		{0, 0, 0, 0}
+ 	};
++	struct qdl_incdir *incdir;
+ 	int opt;
+ 
+ 	*opts = (struct qdl_opts){
+@@ -175,6 +185,7 @@ int qdl_parse_args(int argc, char **argv, struct qdl_opts *opts)
+ 		.skipblock_mode = QDL_SKIPBLOCK_NONE,
+ 		.slot = UINT_MAX,
+ 	};
++	list_init(&opts->incdirs);
+ 
+ 	while ((opt = getopt_long(argc, argv, "dvi:lu:S:D:s:fcnt:T:Rqh", options, NULL)) != -1) {
+ 		switch (opt) {
+@@ -199,7 +210,13 @@ int qdl_parse_args(int argc, char **argv, struct qdl_opts *opts)
+ 			opts->allow_missing = true;
+ 			break;
+ 		case 'i':
+-			opts->incdir = optarg;
++			incdir = calloc(1, sizeof(*incdir));
++			if (!incdir) {
++				ux_err("failed to allocate include directory\n");
++				return QDL_ARGS_ERROR;
++			}
++			incdir->path = optarg;
++			list_append(&opts->incdirs, &incdir->node);
+ 			break;
+ 		case 'l':
+ 			opts->finalize_provisioning = true;
+diff --git a/src/cli.h b/src/cli.h
+index 46b36ea..85eeeb7 100644
+--- a/src/cli.h
++++ b/src/cli.h
+@@ -8,6 +8,8 @@
+ #include <stdbool.h>
+ #include <stdio.h>
+ 
++#include "list.h"
++
+ /* Long-only option ids, distinct from any short option character. */
+ enum {
+ 	OPT_BACKEND = 0x100,
+@@ -20,7 +22,7 @@ struct qdl_opts {
+ 	enum qdl_storage_type storage_type;
+ 	enum QDL_DEVICE_TYPE dev_type;
+ 	enum qdl_skipblock_mode skipblock_mode;
+-	char *incdir;
++	struct list_head incdirs;
+ 	char *serial;
+ 	const char *vip_generate_dir;
+ 	const char *vip_table_path;
+@@ -41,6 +43,7 @@ enum {
+ 
+ int qdl_parse_args(int argc, char **argv, struct qdl_opts *opts);
+ int qdl_take_color_option(int *argc, char **argv);
++void qdl_free_opts(struct qdl_opts *opts);
+ void print_usage(FILE *out);
+ void print_version(void);
+ 
+diff --git a/src/contents.c b/src/contents.c
+index feca449..274ac45 100644
+--- a/src/contents.c
++++ b/src/contents.c
+@@ -878,7 +878,7 @@ err_free_valid_selectors:
+ }
+ 
+ int contents_load(struct list_head *ops, const char *filename, char *specifier,
+-		  struct sahara_image *images, const char *incdir)
++		  struct sahara_image *images, struct list_head *incdirs)
+ {
+ 	struct contents_filter filter = {};
+ 	struct contents_entry *entry;
+@@ -939,7 +939,7 @@ int contents_load(struct list_head *ops, const char *filename, char *specifier,
+ 			filter.flavor = flavor;
+ 
+ 			ret = program_load(ops, qdl_pathbuf_str(&entry->path),
+-					   storage_type == QDL_STORAGE_NAND, false, &filter, incdir);
++					   storage_type == QDL_STORAGE_NAND, false, &filter, incdirs);
+ 			if (ret < 0) {
+ 				ux_err("failed to load program: %s\n", entry->filename);
+ 				goto out_free_contents;
+diff --git a/src/contents.h b/src/contents.h
+index 3df0d6a..bc453b9 100644
+--- a/src/contents.h
++++ b/src/contents.h
+@@ -15,7 +15,7 @@ struct pathbuf;
+ struct contents_filter;
+ 
+ int contents_load(struct list_head *ops, const char *filename, char *specifier,
+-		  struct sahara_image *images, const char *incdir);
++		  struct sahara_image *images, struct list_head *incdirs);
+ int contents_load_programmers(const char *filename, char *specifier,
+ 			      struct sahara_image *images);
+ int contents_resolve_path(struct contents_filter *filter, const char *filename, struct pathbuf *path);
+diff --git a/src/flashmap.c b/src/flashmap.c
+index e2e52a5..fe644ea 100644
+--- a/src/flashmap.c
++++ b/src/flashmap.c
+@@ -22,26 +22,29 @@ enum {
+ 	QDL_FILE_PROGRAM,
+ };
+ 
+-static int flashmap_resolve_path(char *path, size_t path_size, const char *filename, const char *incdir)
++static int flashmap_resolve_path(char *path, size_t path_size, const char *filename,
++				 struct list_head *incdirs)
+ {
++	struct qdl_incdir *incdir;
++
+ 	if (!filename) {
+ 		ux_err_tag(UX_TAG_FLASHMAP, "filename is null\n");
+ 		return -1;
+ 	}
+ 
+-	if (incdir) {
+-		snprintf(path, path_size, "%s/%s", incdir, filename);
+-		if (access(path, F_OK))
+-			snprintf(path, path_size, "%s", filename);
+-	} else {
+-		snprintf(path, path_size, "%s", filename);
++	list_for_each_entry(incdir, incdirs, node) {
++		snprintf(path, path_size, "%s/%s", incdir->path, filename);
++		if (!access(path, F_OK))
++			return 0;
+ 	}
+ 
++	snprintf(path, path_size, "%s", filename);
++
+ 	return 0;
+ }
+ 
+ static int flashmap_get_legacy_programmer(struct qdl_zip *zip, struct json_value *layout,
+-					  struct sahara_image *images, const char *incdir)
++					  struct sahara_image *images, struct list_head *incdirs)
+ {
+ 	struct json_value *programmers;
+ 	const char *filename;
+@@ -66,7 +69,7 @@ static int flashmap_get_legacy_programmer(struct qdl_zip *zip, struct json_value
+ 		return -1;
+ 	}
+ 
+-	if (flashmap_resolve_path(path, sizeof(path), filename, incdir))
++	if (flashmap_resolve_path(path, sizeof(path), filename, incdirs))
+ 		return -1;
+ 
+ 	ux_debug_tag(UX_TAG_FLASHMAP, "selected programmer: %s\n", path);
+@@ -75,7 +78,7 @@ static int flashmap_get_legacy_programmer(struct qdl_zip *zip, struct json_value
+ }
+ 
+ static int flashmap_get_programmer_map(struct qdl_zip *zip, struct json_value *layout,
+-				       struct sahara_image *images, const char *incdir)
++				       struct sahara_image *images, struct list_head *incdirs)
+ {
+ 	struct json_value *programmers;
+ 	struct json_value *entry;
+@@ -106,7 +109,7 @@ static int flashmap_get_programmer_map(struct qdl_zip *zip, struct json_value *l
+ 		}
+ 
+ 		filename = entry->u.string;
+-		ret = flashmap_resolve_path(path, sizeof(path), filename, incdir);
++		ret = flashmap_resolve_path(path, sizeof(path), filename, incdirs);
+ 		if (ret)
+ 			return ret;
+ 
+@@ -128,17 +131,17 @@ static int flashmap_get_programmer_map(struct qdl_zip *zip, struct json_value *l
+ }
+ 
+ static int flashmap_get_programmers(struct qdl_zip *zip, struct json_value *layout,
+-				    struct sahara_image *images, const char *incdir,
++				    struct sahara_image *images, struct list_head *incdirs,
+ 				    bool uses_programmer_map)
+ {
+ 	if (uses_programmer_map)
+-		return flashmap_get_programmer_map(zip, layout, images, incdir);
++		return flashmap_get_programmer_map(zip, layout, images, incdirs);
+ 
+-	return flashmap_get_legacy_programmer(zip, layout, images, incdir);
++	return flashmap_get_legacy_programmer(zip, layout, images, incdirs);
+ }
+ 
+ static int flashmap_load_xml(struct list_head *ops, struct qdl_zip *zip, const char *filename,
+-			     bool is_nand, const char *incdir)
++			     bool is_nand, struct list_head *incdirs)
+ {
+ 	struct qdl_file file;
+ 	xmlNode *node;
+@@ -199,7 +202,7 @@ static int flashmap_load_xml(struct list_head *ops, struct qdl_zip *zip, const c
+ 
+ 	switch (type) {
+ 	case QDL_FILE_PROGRAM:
+-		ret = program_load_xml(ops, doc, zip, filename, is_nand, false, NULL, incdir);
++		ret = program_load_xml(ops, doc, zip, filename, is_nand, false, NULL, incdirs);
+ 		break;
+ 	case QDL_FILE_PATCH:
+ 		ret = patch_load_xml(ops, doc, filename);
+@@ -221,7 +224,7 @@ out_close_file:
+ }
+ 
+ static int flashmap_enumerate_programmables(struct json_value *list, struct list_head *ops,
+-					    struct qdl_zip *zip, const char *incdir)
++					    struct qdl_zip *zip, struct list_head *incdirs)
+ {
+ 	struct json_value *programmable;
+ 	struct json_value *files;
+@@ -280,10 +283,10 @@ static int flashmap_enumerate_programmables(struct json_value *list, struct list
+ 				return -1;
+ 			}
+ 
+-			if (flashmap_resolve_path(path, sizeof(path), file, incdir))
++			if (flashmap_resolve_path(path, sizeof(path), file, incdirs))
+ 				return -1;
+ 
+-			ret = flashmap_load_xml(ops, zip, path, is_nand, incdir);
++			ret = flashmap_load_xml(ops, zip, path, is_nand, incdirs);
+ 			if (ret)
+ 				return ret;
+ 		}
+@@ -412,9 +415,10 @@ static struct json_value *flashmap_select_layout(struct json_value *layouts, con
+ }
+ 
+ int flashmap_load(struct list_head *ops, const char *filename, char *specifier,
+-		  struct sahara_image *images, const char *incdir)
++		  struct sahara_image *images, struct list_head *incdirs)
+ {
+ 	struct list_head flashmap_ops = LIST_INIT(flashmap_ops);
++	struct list_head no_incdirs = LIST_INIT(no_incdirs);
+ 	enum qdl_storage_type current_type = QDL_STORAGE_UNKNOWN;
+ 	struct json_value *programmable;
+ 	struct json_value *product;
+@@ -449,6 +453,10 @@ int flashmap_load(struct list_head *ops, const char *filename, char *specifier,
+ 		return -1;
+ 	}
+ 
++	/* Include directories don't apply to files inside a zip */
++	if (zip || !incdirs)
++		incdirs = &no_incdirs;
++
+ 	ret = qdl_file_open(zip, zip ? "flashmap.json" : filename, &flashmap);
+ 	if (ret < 0) {
+ 		ux_err("failed to open flashmap\n");
+@@ -508,7 +516,7 @@ int flashmap_load(struct list_head *ops, const char *filename, char *specifier,
+ 		goto out_free_json;
+ 	}
+ 
+-	ret = flashmap_get_programmers(zip, layout, images, zip ? NULL : incdir, uses_programmer_map);
++	ret = flashmap_get_programmers(zip, layout, images, incdirs, uses_programmer_map);
+ 	if (ret)
+ 		goto out_free_json;
+ 
+@@ -520,7 +528,7 @@ int flashmap_load(struct list_head *ops, const char *filename, char *specifier,
+ 		goto out_free_json;
+ 	}
+ 
+-	ret = flashmap_enumerate_programmables(programmable, &flashmap_ops, zip, zip ? NULL : incdir);
++	ret = flashmap_enumerate_programmables(programmable, &flashmap_ops, zip, incdirs);
+ 	if (ret < 0) {
+ 		firehose_free_ops(&flashmap_ops);
+ 		sahara_images_free(images, MAPPING_SZ);
+diff --git a/src/flashmap.h b/src/flashmap.h
+index 1a5210b..969b3b4 100644
+--- a/src/flashmap.h
++++ b/src/flashmap.h
+@@ -11,7 +11,7 @@
+ struct sahara_image;
+ 
+ int flashmap_load(struct list_head *ops, const char *filename, char *specifier,
+-		  struct sahara_image *images, const char *incdir);
++		  struct sahara_image *images, struct list_head *incdirs);
+ 
+ /*
+  * Implemented in zipper.c, which is only built with zip-container
+diff --git a/src/program.c b/src/program.c
+index 83eafe3..47696ae 100644
+--- a/src/program.c
++++ b/src/program.c
+@@ -173,7 +173,7 @@ static int program_load_sparse(struct list_head *ops, struct firehose_op *progra
+ }
+ 
+ static int program_resolve_path(struct firehose_op *program, const char *program_file,
+-				struct contents_filter *contents_filter, const char *incdir)
++				struct contents_filter *contents_filter, struct list_head *incdirs)
+ {
+ 	char *program_file_copy;
+ 	char candidate[PATH_MAX];
+@@ -181,6 +181,7 @@ static int program_resolve_path(struct firehose_op *program, const char *program
+ 	const char *program_dir;
+ 	struct pathbuf pathbuf = {};
+ 	char *resolved;
++	struct qdl_incdir *incdir;
+ 	size_t len;
+ 	int ret;
+ 
+@@ -200,9 +201,9 @@ static int program_resolve_path(struct firehose_op *program, const char *program
+ 		return 0;
+ 	}
+ 
+-	/* Look for the file in include directory */
+-	if (incdir) {
+-		snprintf(candidate, sizeof(candidate), "%s/%s", incdir, filename);
++	/* Look for the file in the include directories, first match wins */
++	list_for_each_entry(incdir, incdirs, node) {
++		snprintf(candidate, sizeof(candidate), "%s/%s", incdir->path, filename);
+ 		if (!access(candidate, F_OK)) {
+ 			resolved = strdup(candidate);
+ 			if (!resolved)
+@@ -237,7 +238,8 @@ static int program_resolve_path(struct firehose_op *program, const char *program
+ 
+ static int load_program_tag(struct list_head *ops, xmlNode *node, bool is_nand,
+ 			    bool allow_missing, struct qdl_zip *zip,
+-			    const char *program_file, struct contents_filter *contents_filter, const char *incdir)
++			    const char *program_file, struct contents_filter *contents_filter,
++			    struct list_head *incdirs)
+ {
+ 	struct firehose_op *program;
+ 	struct qdl_file file = {};
+@@ -274,7 +276,7 @@ static int load_program_tag(struct list_head *ops, xmlNode *node, bool is_nand,
+ 	}
+ 
+ 	if (program->filename) {
+-		ret = program_resolve_path(program, program_file, contents_filter, incdir);
++		ret = program_resolve_path(program, program_file, contents_filter, incdirs);
+ 		if (ret < 0)
+ 			goto err_free_op;
+ 
+@@ -328,7 +330,8 @@ err_free_op:
+ }
+ 
+ int program_load_xml(struct list_head *ops, xmlDoc *doc, struct qdl_zip *zip, const char *program_file,
+-		     bool is_nand, bool allow_missing, struct contents_filter *contents_filter, const char *incdir)
++		     bool is_nand, bool allow_missing, struct contents_filter *contents_filter,
++		     struct list_head *incdirs)
+ {
+ 	xmlNode *node;
+ 	xmlNode *root;
+@@ -343,7 +346,7 @@ int program_load_xml(struct list_head *ops, xmlDoc *doc, struct qdl_zip *zip, co
+ 			errors = load_erase_tag(ops, node, is_nand);
+ 		else if (!xmlStrcmp(node->name, (xmlChar *)"program"))
+ 			errors = load_program_tag(ops, node, is_nand, allow_missing, zip,
+-						  program_file, contents_filter, incdir);
++						  program_file, contents_filter, incdirs);
+ 		else {
+ 			ux_err("unrecognized tag \"%s\" in program-type file \"%s\"\n", node->name, program_file);
+ 			errors = -EINVAL;
+@@ -357,7 +360,8 @@ int program_load_xml(struct list_head *ops, xmlDoc *doc, struct qdl_zip *zip, co
+ }
+ 
+ int program_load(struct list_head *ops, const char *program_file, bool is_nand,
+-		 bool allow_missing, struct contents_filter *contents_filter, const char *incdir)
++		 bool allow_missing, struct contents_filter *contents_filter,
++		 struct list_head *incdirs)
+ {
+ 	xmlDoc *doc;
+ 	int errors;
+@@ -368,7 +372,8 @@ int program_load(struct list_head *ops, const char *program_file, bool is_nand,
+ 		return -EINVAL;
+ 	}
+ 
+-	errors = program_load_xml(ops, doc, NULL, program_file, is_nand, allow_missing, contents_filter, incdir);
++	errors = program_load_xml(ops, doc, NULL, program_file, is_nand, allow_missing,
++				  contents_filter, incdirs);
+ 
+ 	xmlFreeDoc(doc);
+ 
+diff --git a/src/program.h b/src/program.h
+index 1e396ef..4da082b 100644
+--- a/src/program.h
++++ b/src/program.h
+@@ -17,9 +17,11 @@ struct qdl_zip;
+ struct contents_filter;
+ 
+ int program_load(struct list_head *ops, const char *program_file, bool is_nand,
+-		 bool allow_missing, struct contents_filter *contents_filter, const char *incdir);
++		 bool allow_missing, struct contents_filter *contents_filter,
++		 struct list_head *incdirs);
+ int program_load_xml(struct list_head *ops, xmlDoc *doc, struct qdl_zip *zip, const char *program_file,
+-		     bool is_nand, bool allow_missing, struct contents_filter *contents_filter, const char *incdir);
++		     bool is_nand, bool allow_missing, struct contents_filter *contents_filter,
++		     struct list_head *incdirs);
+ int erase_execute(struct qdl_device *qdl, struct firehose_op *op,
+ 		  int (*apply)(struct qdl_device *qdl, struct firehose_op *op));
+ int program_find_bootable_partition(struct list_head *ops, bool *multiple_found);
+diff --git a/src/qdl.c b/src/qdl.c
+index a086d51..c424886 100644
+--- a/src/qdl.c
++++ b/src/qdl.c
+@@ -452,7 +452,7 @@ static int qdl_ensure_configured(struct list_head *ops, enum qdl_storage_type st
+ }
+ 
+ static int qdl_cmd_flash(struct list_head *firehose_ops, const char *arg,
+-			 const char *incdir, struct sahara_image *images)
++			 struct list_head *incdirs, struct sahara_image *images)
+ {
+ 	struct qdl_file flashmap;
+ 	struct qdl_zip *zip = NULL;
+@@ -497,10 +497,10 @@ static int qdl_cmd_flash(struct list_head *firehose_ops, const char *arg,
+ 
+ 	switch (file_type) {
+ 	case QDL_FILE_CONTENTS:
+-		ret = contents_load(firehose_ops, filename, specifier, images, incdir);
++		ret = contents_load(firehose_ops, filename, specifier, images, incdirs);
+ 		break;
+ 	case QDL_CMD_FLASH:
+-		ret = flashmap_load(firehose_ops, filename, specifier, images, incdir);
++		ret = flashmap_load(firehose_ops, filename, specifier, images, incdirs);
+ 		break;
+ 	default:
+ 		if (qdl_zip_supported())
+@@ -737,7 +737,7 @@ static int qdl_build_op_list(int argc, char **argv, int start,
+ 		case QDL_FILE_PROGRAM:
+ 			ret = program_load(ops, argv[idx],
+ 					   opts->storage_type == QDL_STORAGE_NAND,
+-					   opts->allow_missing, NULL, opts->incdir);
++					   opts->allow_missing, NULL, &opts->incdirs);
+ 			if (ret < 0)
+ 				ux_diex(1, "program_load %s failed", argv[idx]);
+ 
+@@ -746,7 +746,7 @@ static int qdl_build_op_list(int argc, char **argv, int start,
+ 					" changes. Allow explicitly with --allow-fusing parameter");
+ 			break;
+ 		case QDL_FILE_READ:
+-			ret = read_op_load(ops, argv[idx], opts->incdir);
++			ret = read_op_load(ops, argv[idx], &opts->incdirs);
+ 			if (ret < 0)
+ 				ux_diex(1, "read_op_load %s failed", argv[idx]);
+ 			break;
+@@ -793,7 +793,7 @@ static int qdl_build_op_list(int argc, char **argv, int start,
+ 		case QDL_CMD_FLASH:
+ 			if (idx + 1 >= argc)
+ 				ux_diex(1, "flash command missing operands");
+-			ret = qdl_cmd_flash(ops, argv[idx + 1], opts->incdir, images);
++			ret = qdl_cmd_flash(ops, argv[idx + 1], &opts->incdirs, images);
+ 			if (ret < 0)
+ 				return -1;
+ 			idx += 1;
+@@ -827,10 +827,10 @@ static int qdl_flash(int argc, char **argv)
+ 	ufs_provisioning_init(&ufs);
+ 
+ 	ret = qdl_parse_args(argc, argv, &opts);
+-	if (ret == QDL_ARGS_DONE)
+-		return 0;
+-	if (ret == QDL_ARGS_ERROR)
+-		return 1;
++	if (ret != QDL_ARGS_OK) {
++		qdl_free_opts(&opts);
++		return ret == QDL_ARGS_ERROR;
++	}
+ 
+ 	qdl = qdl_init(opts.dev_type);
+ 	if (!qdl) {
+@@ -918,6 +918,8 @@ out_cleanup:
+ 
+ 	ufs_provisioning_cleanup(&ufs);
+ 
++	qdl_free_opts(&opts);
++
+ 	if (qdl) {
+ 		if (qdl->vip_data.state != VIP_DISABLED)
+ 			vip_transfer_deinit(qdl);
+diff --git a/src/read.c b/src/read.c
+index abb0ae7..8818279 100644
+--- a/src/read.c
++++ b/src/read.c
+@@ -18,12 +18,13 @@
+ #include "firehose.h"
+ #include "gpt.h"
+ 
+-int read_op_load(struct list_head *ops, const char *read_op_file, const char *incdir)
++int read_op_load(struct list_head *ops, const char *read_op_file, struct list_head *incdirs)
+ {
+ 	struct firehose_op *read_op;
+ 	xmlNode *node;
+ 	xmlNode *root;
+ 	xmlDoc *doc;
++	struct qdl_incdir *incdir;
+ 	int errors;
+ 	char tmp[PATH_MAX];
+ 
+@@ -67,11 +68,14 @@ int read_op_load(struct list_head *ops, const char *read_op_file, const char *in
+ 			return -EINVAL;
+ 		}
+ 
+-		if (incdir && read_op->filename) {
+-			snprintf(tmp, PATH_MAX, "%s/%s", incdir, read_op->filename);
++		list_for_each_entry(incdir, incdirs, node) {
++			if (!read_op->filename)
++				break;
++			snprintf(tmp, PATH_MAX, "%s/%s", incdir->path, read_op->filename);
+ 			if (access(tmp, F_OK) != -1) {
+ 				free((void *)read_op->filename);
+ 				read_op->filename = strdup(tmp);
++				break;
+ 			}
+ 		}
+ 
+diff --git a/src/read.h b/src/read.h
+index 6084272..9496fe8 100644
+--- a/src/read.h
++++ b/src/read.h
+@@ -12,7 +12,7 @@
+ struct qdl_device;
+ struct firehose_op;
+ 
+-int read_op_load(struct list_head *ops, const char *read_op_file, const char *incdir);
++int read_op_load(struct list_head *ops, const char *read_op_file, struct list_head *incdirs);
+ int read_cmd_add(struct list_head *ops, const char *address, const char *filename);
+ int sha256_cmd_add(struct list_head *ops, const char *address);
+ 
+diff --git a/tests/test_cli.c b/tests/test_cli.c
+index f643341..3c8b165 100644
+--- a/tests/test_cli.c
++++ b/tests/test_cli.c
+@@ -91,7 +91,7 @@ static void test_defaults(void **state)
+ 	assert_int_equal(o.dev_type, QDL_DEVICE_AUTO);
+ 	assert_int_equal(o.skipblock_mode, QDL_SKIPBLOCK_NONE);
+ 	assert_int_equal(o.slot, UINT_MAX);
+-	assert_null(o.incdir);
++	assert_true(list_empty(&o.incdirs));
+ 	assert_null(o.serial);
+ 	assert_false(o.allow_missing);
+ 	assert_false(o.allow_fusing);
+@@ -153,7 +153,7 @@ static void test_flags_and_values(void **state)
+ 	assert_true(o.allow_fusing);
+ 	assert_true(o.finalize_provisioning);
+ 	assert_true(o.skip_reset);
+-	assert_string_equal(o.incdir, "incdir");
++	assert_string_equal(list_entry_first(&o.incdirs, struct qdl_incdir, node)->path, "incdir");
+ 	assert_string_equal(o.serial, "0AA94EFD");
+ 	assert_int_equal(o.slot, 3);
+ 	assert_int_equal(o.out_chunk_size, 4096);
+@@ -161,6 +161,7 @@ static void test_flags_and_values(void **state)
+ 	assert_string_equal(o.vip_generate_dir, "vipdir");
+ 	/* --create-digests also enforces dry-run. */
+ 	assert_int_equal(o.dev_type, QDL_DEVICE_SIM);
++	qdl_free_opts(&o);
+ }
+ 
+ static void test_help_version_and_usage(void **state)
+diff --git a/tests/test_contents_selectors.c b/tests/test_contents_selectors.c
+index 0173708..d60dcd3 100644
+--- a/tests/test_contents_selectors.c
++++ b/tests/test_contents_selectors.c
+@@ -102,14 +102,14 @@ int decode_sahara_config(struct sahara_image *blob, struct sahara_image *images,
+ 
+ int program_load(struct list_head *ops, const char *program_file, bool is_nand,
+ 		 bool allow_missing, struct contents_filter *contents_filter,
+-		 const char *incdir)
++		 struct list_head *incdirs)
+ {
+ 	(void)ops;
+ 	(void)program_file;
+ 	(void)is_nand;
+ 	(void)allow_missing;
+ 	(void)contents_filter;
+-	(void)incdir;
++	(void)incdirs;
+ 
+ 	return -1;
+ }
+diff --git a/tests/test_contents_xml.c b/tests/test_contents_xml.c
+index ee97ab2..6e8f5ec 100644
+--- a/tests/test_contents_xml.c
++++ b/tests/test_contents_xml.c
+@@ -124,14 +124,14 @@ int decode_sahara_config(struct sahara_image *blob, struct sahara_image *images,
+ 
+ int program_load(struct list_head *ops, const char *program_file, bool is_nand,
+ 		 bool allow_missing, struct contents_filter *contents_filter,
+-		 const char *incdir)
++		 struct list_head *incdirs)
+ {
+ 	(void)ops;
+ 	(void)program_file;
+ 	(void)is_nand;
+ 	(void)allow_missing;
+ 	(void)contents_filter;
+-	(void)incdir;
++	(void)incdirs;
+ 
+ 	return -1;
+ }
+diff --git a/tests/test_flashmap.c b/tests/test_flashmap.c
+index 910bdf0..8ade716 100644
+--- a/tests/test_flashmap.c
++++ b/tests/test_flashmap.c
+@@ -289,7 +289,8 @@ void firehose_free_ops(struct list_head *ops)
+ }
+ 
+ int program_load_xml(struct list_head *ops, xmlDoc *doc, struct qdl_zip *zip, const char *program_file,
+-		     bool is_nand, bool allow_missing, struct contents_filter *contents_filter, const char *incdir)
++		     bool is_nand, bool allow_missing, struct contents_filter *contents_filter,
++		     struct list_head *incdirs)
+ {
+ 	struct firehose_op *op;
+ 
+@@ -298,7 +299,7 @@ int program_load_xml(struct list_head *ops, xmlDoc *doc, struct qdl_zip *zip, co
+ 	(void)is_nand;
+ 	(void)allow_missing;
+ 	(void)contents_filter;
+-	(void)incdir;
++	(void)incdirs;
+ 
+ 	op = firehose_alloc_op(FIREHOSE_OP_PROGRAM);
+ 	op->filename = strdup(program_file);
+diff --git a/tests/test_op_loaders.c b/tests/test_op_loaders.c
+index 1b8c8c5..c33612f 100644
+--- a/tests/test_op_loaders.c
++++ b/tests/test_op_loaders.c
+@@ -52,6 +52,8 @@ struct firehose_op *firehose_alloc_op(int type)
+ }
+ 
+ /* --- helpers --- */
++static struct list_head no_incdirs = LIST_INIT(no_incdirs);
++
+ static void free_ops(struct list_head *ops)
+ {
+ 	struct firehose_op *op;
+@@ -161,7 +163,7 @@ static int load_read_file(struct list_head *ops, const char *xml)
+ 	fputs(xml, f);
+ 	fclose(f);
+ 
+-	ret = read_op_load(ops, path, NULL);
++	ret = read_op_load(ops, path, &no_incdirs);
+ 
+ 	unlink(path);
+ 	rmdir(dir);
+@@ -206,7 +208,7 @@ static void test_read_missing_file_fails(void **state)
+ 	struct list_head ops = LIST_INIT(ops);
+ 	(void)state;
+ 
+-	assert_true(read_op_load(&ops, "/nonexistent/qdl/read.xml", NULL) < 0);
++	assert_true(read_op_load(&ops, "/nonexistent/qdl/read.xml", &no_incdirs) < 0);
+ 	free_ops(&ops);
+ }
+ 
+diff --git a/tests/test_program_load_xml.c b/tests/test_program_load_xml.c
+index 86931e1..f1665cc 100644
+--- a/tests/test_program_load_xml.c
++++ b/tests/test_program_load_xml.c
+@@ -43,6 +43,14 @@
+ 
+ bool qdl_debug;
+ 
++static struct list_head test_incdirs;
++static struct qdl_incdir test_incdir = {
++	.path = TEST_INCDIR,
++	.node = { &test_incdirs, &test_incdirs },
++};
++
++static struct list_head test_incdirs = { &test_incdir.node, &test_incdir.node };
++
+ static const char *existing_paths[4];
+ 
+ static void set_existing_paths(const char *path0, const char *path1, const char *path2)
+@@ -283,7 +291,7 @@ static void test_incdir_takes_precedence(void **state)
+ 	if (!doc)
+ 		fail_msg("failed to parse synthetic program XML");
+ 
+-	ret = program_load_xml(&ops, doc, NULL, TEST_PROGRAM_FILE, false, false, NULL, TEST_INCDIR);
++	ret = program_load_xml(&ops, doc, NULL, TEST_PROGRAM_FILE, false, false, NULL, &test_incdirs);
+ 	if (ret)
+ 		fail_msg("incdir payload should be accepted, got %d", ret);
+ 
+@@ -310,7 +318,7 @@ static void test_program_xml_directory_is_used(void **state)
+ 	if (!doc)
+ 		fail_msg("failed to parse synthetic program XML");
+ 
+-	ret = program_load_xml(&ops, doc, NULL, TEST_PROGRAM_FILE, false, false, NULL, TEST_INCDIR);
++	ret = program_load_xml(&ops, doc, NULL, TEST_PROGRAM_FILE, false, false, NULL, &test_incdirs);
+ 	if (ret)
+ 		fail_msg("XML-adjacent payload should be accepted, got %d", ret);
+ 
+@@ -337,7 +345,7 @@ static void test_program_xml_directory_takes_precedence_over_current_directory(v
+ 	if (!doc)
+ 		fail_msg("failed to parse synthetic program XML");
+ 
+-	ret = program_load_xml(&ops, doc, NULL, TEST_PROGRAM_FILE, false, false, NULL, TEST_INCDIR);
++	ret = program_load_xml(&ops, doc, NULL, TEST_PROGRAM_FILE, false, false, NULL, &test_incdirs);
+ 	if (ret)
+ 		fail_msg("XML-adjacent payload should beat current-directory fallback, got %d", ret);
+ 
+@@ -365,7 +373,7 @@ static void test_current_directory_is_used_when_path_resolution_misses(void **st
+ 		fail_msg("failed to parse synthetic program XML");
+ 
+ 	/* Compatibility fallback: leave the original relative filename intact. */
+-	ret = program_load_xml(&ops, doc, NULL, TEST_PROGRAM_FILE, false, false, NULL, TEST_INCDIR);
++	ret = program_load_xml(&ops, doc, NULL, TEST_PROGRAM_FILE, false, false, NULL, &test_incdirs);
+ 	if (ret)
+ 		fail_msg("relative fallback payload should be accepted, got %d", ret);
+ 
+@@ -391,7 +399,7 @@ static void test_missing_file_fails_without_allow_missing(void **state)
+ 	if (!doc)
+ 		fail_msg("failed to parse synthetic program XML");
+ 
+-	ret = program_load_xml(&ops, doc, NULL, TEST_PROGRAM_FILE, false, false, NULL, TEST_INCDIR);
++	ret = program_load_xml(&ops, doc, NULL, TEST_PROGRAM_FILE, false, false, NULL, &test_incdirs);
+ 	if (ret != -1)
+ 		fail_msg("missing payload should fail without allow_missing, got %d", ret);
+ 	if (!list_empty(&ops))
+@@ -414,7 +422,7 @@ static void test_missing_file_is_tolerated_with_allow_missing(void **state)
+ 	if (!doc)
+ 		fail_msg("failed to parse synthetic program XML");
+ 
+-	ret = program_load_xml(&ops, doc, NULL, TEST_PROGRAM_FILE, false, true, NULL, TEST_INCDIR);
++	ret = program_load_xml(&ops, doc, NULL, TEST_PROGRAM_FILE, false, true, NULL, &test_incdirs);
+ 	if (ret)
+ 		fail_msg("missing payload should be tolerated with allow_missing, got %d", ret);
+ 
+-- 
+2.56.1
+
+
+From 3d9fd5a53b4d812c57bad1bc339ff1b2f09f4faa Mon Sep 17 00:00:00 2001
+From: lucarin91 <l.rinaldi@arduino.cc>
+Date: Thu, 31 Dec 2026 17:32:58 +0100
+Subject: [PATCH 2/5] file: add libarchive backend for tar archive members
+
+Allow reading flash images straight from a tar archive (plain, gzip,
+bzip2, xz, zstd) instead of extracting it, saving the disk space.
+---
+ meson.build          |   8 +
+ meson_options.txt    |   1 +
+ src/file.c           |  16 ++
+ src/file.h           |  26 +++
+ src/file_archive.c   | 426 +++++++++++++++++++++++++++++++++++++++++++
+ src/file_noarchive.c |  71 ++++++++
+ src/meson.build      |   8 +
+ 7 files changed, 556 insertions(+)
+ create mode 100644 src/file_archive.c
+ create mode 100644 src/file_noarchive.c
+
+diff --git a/meson.build b/meson.build
+index 0a310cc..3b38ae3 100644
+--- a/meson.build
++++ b/meson.build
+@@ -28,6 +28,7 @@ endif
+ libusb_dep = dependency('libusb-1.0')
+ libxml_dep = dependency('libxml-2.0')
+ libzip_dep = dependency('libzip', required: get_option('zip-container'))
++libarchive_dep = dependency('libarchive', required: get_option('archive-container'))
+ help2man = find_program('help2man', required: false)
+ cmocka_dep = dependency('cmocka', required: get_option('tests'))
+ 
+@@ -59,6 +60,13 @@ if libzip_dep.found()
+   compile_view_deps += libzip_dep
+ endif
+ 
++# Archive (tar, tar.zst, ...) support for --include is optional too; the
++# src subdirectory swaps in no-archive stubs when libarchive is missing.
++if libarchive_dep.found()
++  common_dep += libarchive_dep
++  compile_view_deps += libarchive_dep
++endif
++
+ # Compile-only view of common_dep (includes + cflags, no link args).
+ # Used on executables so their own sources see the headers, while link
+ # args propagate exactly once through the static library below, avoiding
+diff --git a/meson_options.txt b/meson_options.txt
+index b77baae..43a5ce6 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -2,6 +2,7 @@ option('VERSION', type: 'string', value: '', description: 'Project version')
+ option('tests', type: 'feature', value: 'auto', description: 'Build unit tests (requires cmocka)')
+ option('nbdkit', type: 'feature', value: 'auto', description: 'Build the nbdkit plugin (requires nbdkit)')
+ option('zip-container', type: 'feature', value: 'enabled', description: 'Flash from and create zip archives (requires libzip)')
++option('archive-container', type: 'feature', value: 'auto', description: 'Read flashed files from tar archives given to --include (requires libarchive)')
+ option('udev', type: 'feature', value: 'auto', description: 'Install udev rules for EDL device access (Linux only)')
+ option('udevrulesdir', type: 'string', value: '', description: 'Directory for udev rules (default: from udev.pc, else <prefix>/lib/udev/rules.d)')
+ option('udev_group', type: 'string', value: '', description: 'Group granted access to EDL devices in addition to uaccess, e.g. plugdev (default: none)')
+diff --git a/src/file.c b/src/file.c
+index 3163b26..b0d8f3f 100644
+--- a/src/file.c
++++ b/src/file.c
+@@ -37,6 +37,7 @@ int qdl_file_open(struct qdl_zip *qdl_zip, const char *filename, struct qdl_file
+ 	file->fd = fd;
+ 	file->size = len;
+ 	file->zip_file = NULL;
++	file->archive = NULL;
+ 
+ 	return 0;
+ }
+@@ -70,6 +71,14 @@ void *qdl_file_load(struct qdl_file *file, size_t *len)
+ 			goto err_free_buf;
+ 		}
+ 
++		break;
++	case QDL_FILE_TYPE_ARCHIVE:
++		n = qdl_file_read_exact(file, buf, file->size);
++		if ((size_t)n != file->size) {
++			ux_err("failed to load archive member\n");
++			goto err_free_buf;
++		}
++
+ 		break;
+ 	};
+ 
+@@ -93,6 +102,9 @@ void qdl_file_close(struct qdl_file *file)
+ 	case QDL_FILE_TYPE_ZIP:
+ 		qdl_zip_file_close(file);
+ 		break;
++	case QDL_FILE_TYPE_ARCHIVE:
++		qdl_archive_file_close(file);
++		break;
+ 	};
+ 
+ 	file->type = QDL_FILE_TYPE_UNKNOWN;
+@@ -112,6 +124,8 @@ ssize_t qdl_file_read(struct qdl_file *file, void *buf, size_t len)
+ 		return read(file->fd, buf, len);
+ 	case QDL_FILE_TYPE_ZIP:
+ 		return qdl_zip_file_read(file, buf, len);
++	case QDL_FILE_TYPE_ARCHIVE:
++		return qdl_archive_file_read(file, buf, len);
+ 	};
+ 
+ 	return -1;
+@@ -158,6 +172,8 @@ off_t qdl_file_seek(struct qdl_file *file, off_t offset, int whence)
+ 
+ 		ux_err("seek not implemented for zip files\n");
+ 		return -1;
++	case QDL_FILE_TYPE_ARCHIVE:
++		return qdl_archive_file_seek(file, offset, whence);
+ 	};
+ 
+ 	return -1;
+diff --git a/src/file.h b/src/file.h
+index 7a448a8..24fe6fa 100644
+--- a/src/file.h
++++ b/src/file.h
+@@ -6,14 +6,18 @@
+ #define __QDL_FILE_H__
+ 
+ #include <stdbool.h>
++#include <stdint.h>
+ #include <sys/types.h>
+ 
++struct archive;
+ struct zip_file;
++struct qdl_archive;
+ 
+ enum qdl_file_type {
+ 	QDL_FILE_TYPE_UNKNOWN,
+ 	QDL_FILE_TYPE_POSIX,
+ 	QDL_FILE_TYPE_ZIP,
++	QDL_FILE_TYPE_ARCHIVE,
+ };
+ 
+ struct qdl_file {
+@@ -23,6 +27,13 @@ struct qdl_file {
+ 
+ 	int fd;
+ 	struct zip_file *zip_file;
++
++	/* QDL_FILE_TYPE_ARCHIVE */
++	struct qdl_archive *archive;
++	size_t archive_member;
++	uint64_t archive_pos;
++	struct archive *archive_stream;
++	uint64_t archive_stream_pos;
+ };
+ 
+ struct qdl_zip;
+@@ -51,4 +62,19 @@ int qdl_zip_file_open(struct qdl_zip *qzip, const char *filename, struct qdl_fil
+ ssize_t qdl_zip_file_read(struct qdl_file *file, void *buf, size_t len);
+ void qdl_zip_file_close(struct qdl_file *file);
+ 
++/*
++ * Implemented by file_archive.c, backed by libarchive. Builds without
++ * archive-container support compile file_noarchive.c instead, whose
++ * qdl_archive_open() always fails.
++ */
++int qdl_archive_open(const char *filename, struct qdl_archive **__archive);
++struct qdl_archive *qdl_archive_get(struct qdl_archive *archive);
++void qdl_archive_put(struct qdl_archive *archive);
++int qdl_archive_lookup(struct qdl_archive *archive, const char *member);
++
++int qdl_archive_file_open(struct qdl_archive *archive, const char *member, struct qdl_file *file);
++ssize_t qdl_archive_file_read(struct qdl_file *file, void *buf, size_t len);
++off_t qdl_archive_file_seek(struct qdl_file *file, off_t offset, int whence);
++void qdl_archive_file_close(struct qdl_file *file);
++
+ #endif
+diff --git a/src/file_archive.c b/src/file_archive.c
+new file mode 100644
+index 0000000..bcdbf09
+--- /dev/null
++++ b/src/file_archive.c
+@@ -0,0 +1,426 @@
++// SPDX-License-Identifier: BSD-3-Clause
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++#include <archive.h>
++#include <archive_entry.h>
++#include <errno.h>
++#include <limits.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "qdl.h"
++#include "file.h"
++
++/*
++ * Compressed archives cannot be seeked: the archive is indexed once, then
++ * each opened member reads its own stream from the start of the archive.
++ * Seeking backwards restarts that stream.
++ */
++
++#define QDL_ARCHIVE_BLOCK_SIZE	(1024 * 1024)
++#define QDL_ARCHIVE_SKIP_SIZE	(64 * 1024)
++
++struct qdl_archive_member {
++	char *name;
++	uint64_t size;
++	/* ordinal of the member's header in the archive */
++	size_t header;
++};
++
++struct qdl_archive {
++	char *path;
++	unsigned int refcount;
++
++	bool indexed;
++	struct qdl_archive_member *members;
++	size_t num_members;
++};
++
++static struct archive *qdl_archive_stream_open(struct qdl_archive *archive)
++{
++	struct archive *ar;
++
++	ar = archive_read_new();
++	if (!ar) {
++		ux_err("unable to allocate archive reader\n");
++		return NULL;
++	}
++
++	archive_read_support_format_tar(ar);
++	archive_read_support_filter_gzip(ar);
++	archive_read_support_filter_bzip2(ar);
++	archive_read_support_filter_xz(ar);
++	archive_read_support_filter_zstd(ar);
++
++	if (archive_read_open_filename(ar, archive->path, QDL_ARCHIVE_BLOCK_SIZE) != ARCHIVE_OK) {
++		ux_err("unable to open archive \"%s\": %s\n", archive->path,
++		       archive_error_string(ar));
++		archive_read_free(ar);
++		return NULL;
++	}
++
++	return ar;
++}
++
++/* Resolve ".", ".." and redundant slashes, e.g. "./flash/../boot.img" */
++static int qdl_archive_normalize(const char *name, char *out, size_t size)
++{
++	const char *end;
++	size_t olen = 0;
++	size_t len;
++
++	while (*name) {
++		while (*name == '/')
++			name++;
++		if (!*name)
++			break;
++
++		end = strchr(name, '/');
++		len = end ? (size_t)(end - name) : strlen(name);
++
++		if (len == 1 && name[0] == '.') {
++			/* nothing */
++		} else if (len == 2 && name[0] == '.' && name[1] == '.') {
++			if (!olen)
++				return -1;
++			while (olen && out[olen - 1] != '/')
++				olen--;
++			if (olen)
++				olen--;
++		} else {
++			if (olen + !!olen + len + 1 > size)
++				return -1;
++			if (olen)
++				out[olen++] = '/';
++			memcpy(out + olen, name, len);
++			olen += len;
++		}
++
++		name += len;
++	}
++
++	if (!olen)
++		return -1;
++
++	out[olen] = '\0';
++
++	return 0;
++}
++
++static int qdl_archive_index(struct qdl_archive *archive)
++{
++	struct qdl_archive_member *members;
++	struct qdl_archive_member *member;
++	struct archive_entry *entry;
++	char name[PATH_MAX];
++	struct archive *ar;
++	const char *path;
++	size_t header;
++	int ret;
++
++	if (archive->indexed)
++		return 0;
++
++	ux_info("indexing archive \"%s\"\n", archive->path);
++
++	ar = qdl_archive_stream_open(archive);
++	if (!ar)
++		return -1;
++
++	for (header = 0;; header++) {
++		ret = archive_read_next_header(ar, &entry);
++		if (ret == ARCHIVE_EOF)
++			break;
++		if (ret < ARCHIVE_WARN) {
++			ux_err("failed to index archive \"%s\": %s\n", archive->path,
++			       archive_error_string(ar));
++			goto err_free;
++		}
++
++		/* Links have no data of their own and are not supported */
++		path = archive_entry_pathname(entry);
++		if (archive_entry_filetype(entry) != AE_IFREG || archive_entry_hardlink(entry) ||
++		    !path || qdl_archive_normalize(path, name, sizeof(name)))
++			continue;
++
++		members = realloc(archive->members,
++				  (archive->num_members + 1) * sizeof(*members));
++		if (!members) {
++			ux_err("unable to allocate archive index\n");
++			goto err_free;
++		}
++		archive->members = members;
++
++		member = &archive->members[archive->num_members];
++		member->name = strdup(name);
++		if (!member->name) {
++			ux_err("unable to allocate archive index\n");
++			goto err_free;
++		}
++		member->size = archive_entry_size(entry);
++		member->header = header;
++		archive->num_members++;
++	}
++
++	archive_read_free(ar);
++	archive->indexed = true;
++
++	return 0;
++
++err_free:
++	archive_read_free(ar);
++	return -1;
++}
++
++static struct qdl_archive_member *qdl_archive_find(struct qdl_archive *archive,
++						   const char *path)
++{
++	char name[PATH_MAX];
++	size_t i;
++
++	if (qdl_archive_normalize(path, name, sizeof(name)))
++		return NULL;
++
++	/* A later member replaces an earlier one, as in tar */
++	for (i = archive->num_members; i-- > 0;) {
++		if (!strcmp(archive->members[i].name, name))
++			return &archive->members[i];
++	}
++
++	return NULL;
++}
++
++int qdl_archive_lookup(struct qdl_archive *archive, const char *member)
++{
++	if (qdl_archive_index(archive))
++		return -1;
++
++	return qdl_archive_find(archive, member) ? 1 : 0;
++}
++
++static void qdl_archive_file_stream_close(struct qdl_file *file)
++{
++	if (file->archive_stream)
++		archive_read_free(file->archive_stream);
++	file->archive_stream = NULL;
++	file->archive_stream_pos = 0;
++}
++
++static int qdl_archive_file_stream_seek(struct qdl_file *file)
++{
++	struct qdl_archive *archive = file->archive;
++	struct qdl_archive_member *member = &archive->members[file->archive_member];
++	struct archive_entry *entry;
++	char buf[QDL_ARCHIVE_SKIP_SIZE];
++	la_ssize_t n;
++	size_t chunk;
++	size_t i;
++	int ret;
++
++	if (file->archive_stream && file->archive_stream_pos > file->archive_pos)
++		qdl_archive_file_stream_close(file);
++
++	if (!file->archive_stream) {
++		file->archive_stream = qdl_archive_stream_open(archive);
++		if (!file->archive_stream)
++			return -1;
++
++		for (i = 0; i <= member->header; i++) {
++			ret = archive_read_next_header(file->archive_stream, &entry);
++			if (ret == ARCHIVE_EOF || ret < ARCHIVE_WARN) {
++				ux_err("failed to locate \"%s\" in archive \"%s\": %s\n",
++				       member->name, archive->path,
++				       ret == ARCHIVE_EOF ? "unexpected end of archive" :
++				       archive_error_string(file->archive_stream));
++				qdl_archive_file_stream_close(file);
++				return -1;
++			}
++		}
++	}
++
++	while (file->archive_stream_pos < file->archive_pos) {
++		chunk = sizeof(buf);
++		if (file->archive_pos - file->archive_stream_pos < chunk)
++			chunk = file->archive_pos - file->archive_stream_pos;
++
++		n = archive_read_data(file->archive_stream, buf, chunk);
++		if (n <= 0) {
++			ux_err("failed to read \"%s\" from archive \"%s\": %s\n",
++			       member->name, archive->path,
++			       n == 0 ? "unexpected end of member" :
++			       archive_error_string(file->archive_stream));
++			qdl_archive_file_stream_close(file);
++			return -1;
++		}
++
++		file->archive_stream_pos += n;
++	}
++
++	return 0;
++}
++
++int qdl_archive_file_open(struct qdl_archive *archive, const char *name,
++			  struct qdl_file *file)
++{
++	struct qdl_archive_member *member;
++
++	if (qdl_archive_index(archive))
++		return -1;
++
++	member = qdl_archive_find(archive, name);
++	if (!member) {
++		ux_err("unable to locate \"%s\" in archive \"%s\"\n", name, archive->path);
++		return -1;
++	}
++
++	if (member->size > SIZE_MAX) {
++		ux_err("\"%s\" in archive \"%s\" is too large to be handled on this host\n",
++		       name, archive->path);
++		return -1;
++	}
++
++	file->type = QDL_FILE_TYPE_ARCHIVE;
++	file->fd = -1;
++	file->size = member->size;
++	file->zip_file = NULL;
++	file->archive = qdl_archive_get(archive);
++	file->archive_member = member - archive->members;
++	file->archive_pos = 0;
++	file->archive_stream = NULL;
++	file->archive_stream_pos = 0;
++
++	return 0;
++}
++
++ssize_t qdl_archive_file_read(struct qdl_file *file, void *buf, size_t len)
++{
++	la_ssize_t n;
++
++	if (file->archive_pos >= file->size)
++		return 0;
++
++	if (len > file->size - file->archive_pos)
++		len = file->size - file->archive_pos;
++
++	if (qdl_archive_file_stream_seek(file))
++		return -1;
++
++	n = archive_read_data(file->archive_stream, buf, len);
++	if (n < 0) {
++		ux_err("failed to read \"%s\" from archive \"%s\": %s\n",
++		       file->archive->members[file->archive_member].name,
++		       file->archive->path, archive_error_string(file->archive_stream));
++		qdl_archive_file_stream_close(file);
++		return -1;
++	}
++
++	file->archive_stream_pos += n;
++	file->archive_pos += n;
++
++	return n;
++}
++
++off_t qdl_archive_file_seek(struct qdl_file *file, off_t offset, int whence)
++{
++	int64_t base;
++	int64_t pos;
++
++	switch (whence) {
++	case SEEK_SET:
++		base = 0;
++		break;
++	case SEEK_CUR:
++		base = (int64_t)file->archive_pos;
++		break;
++	case SEEK_END:
++		base = (int64_t)file->size;
++		break;
++	default:
++		errno = EINVAL;
++		return -1;
++	}
++
++	pos = base + offset;
++	if (pos < 0) {
++		errno = EINVAL;
++		return -1;
++	}
++
++	file->archive_pos = (uint64_t)pos;
++
++	return (off_t)pos;
++}
++
++void qdl_archive_file_close(struct qdl_file *file)
++{
++	qdl_archive_file_stream_close(file);
++	qdl_archive_put(file->archive);
++	file->archive = NULL;
++}
++
++int qdl_archive_open(const char *filename, struct qdl_archive **__archive)
++{
++	struct qdl_archive *archive;
++	struct archive_entry *entry;
++	struct archive *ar;
++	int ret;
++
++	archive = calloc(1, sizeof(*archive));
++	if (!archive)
++		goto err_nomem;
++
++	archive->refcount = 1;
++	archive->path = strdup(filename);
++	if (!archive->path)
++		goto err_nomem;
++
++	/* Read the first header to tell an archive from any other file */
++	ar = qdl_archive_stream_open(archive);
++	if (!ar)
++		goto err_free;
++
++	ret = archive_read_next_header(ar, &entry);
++	if (ret < ARCHIVE_WARN) {
++		ux_err("\"%s\" is not a supported archive: %s\n", filename,
++		       archive_error_string(ar));
++		archive_read_free(ar);
++		goto err_free;
++	}
++	archive_read_free(ar);
++
++	*__archive = archive;
++
++	return 0;
++
++err_nomem:
++	ux_err("unable to allocate archive\n");
++err_free:
++	qdl_archive_put(archive);
++	*__archive = NULL;
++	return -1;
++}
++
++struct qdl_archive *qdl_archive_get(struct qdl_archive *archive)
++{
++	if (archive)
++		archive->refcount++;
++
++	return archive;
++}
++
++void qdl_archive_put(struct qdl_archive *archive)
++{
++	size_t i;
++
++	if (!archive || --archive->refcount)
++		return;
++
++	for (i = 0; i < archive->num_members; i++)
++		free(archive->members[i].name);
++	free(archive->members);
++	free(archive->path);
++	free(archive);
++}
+diff --git a/src/file_noarchive.c b/src/file_noarchive.c
+new file mode 100644
+index 0000000..80f103c
+--- /dev/null
++++ b/src/file_noarchive.c
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: BSD-3-Clause
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++#include "qdl.h"
++#include "file.h"
++
++/*
++ * Built without archive-container support: qdl_archive_open() fails for
++ * every input, so no archive handle ever exists and the remaining helpers
++ * are unreachable, as no qdl_file ever becomes QDL_FILE_TYPE_ARCHIVE.
++ */
++int qdl_archive_open(const char *filename, struct qdl_archive **__archive)
++{
++	ux_err("unable to read \"%s\": built without archive support\n", filename);
++
++	*__archive = NULL;
++
++	return -1;
++}
++
++struct qdl_archive *qdl_archive_get(struct qdl_archive *archive)
++{
++	return archive;
++}
++
++void qdl_archive_put(struct qdl_archive *archive)
++{
++	(void)archive;
++}
++
++int qdl_archive_lookup(struct qdl_archive *archive, const char *member)
++{
++	(void)archive;
++	(void)member;
++
++	return -1;
++}
++
++int qdl_archive_file_open(struct qdl_archive *archive, const char *member,
++			  struct qdl_file *file)
++{
++	(void)archive;
++	(void)member;
++	(void)file;
++
++	return -1;
++}
++
++ssize_t qdl_archive_file_read(struct qdl_file *file, void *buf, size_t len)
++{
++	(void)file;
++	(void)buf;
++	(void)len;
++
++	return -1;
++}
++
++off_t qdl_archive_file_seek(struct qdl_file *file, off_t offset, int whence)
++{
++	(void)file;
++	(void)offset;
++	(void)whence;
++
++	return -1;
++}
++
++void qdl_archive_file_close(struct qdl_file *file)
++{
++	(void)file;
++}
+diff --git a/src/meson.build b/src/meson.build
+index 6945e6a..5c6c799 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -25,6 +25,14 @@ else
+   common_sources += files('file_nozip.c')
+ endif
+ 
++# Archive support for --include (file_archive.c) needs libarchive; without
++# it, file_noarchive.c implements the same entry points as inert stubs.
++if libarchive_dep.found()
++  common_sources += files('file_archive.c')
++else
++  common_sources += files('file_noarchive.c')
++endif
++
+ # qdl: the full flashing tool (shared sources plus the CLI front-end).
+ qdl_sources = lib_sources + files('qdl.c')
+ 
+-- 
+2.56.1
+
+
+From e7e7f48525ce3bb2754018ca1fc7b8873afef2b3 Mon Sep 17 00:00:00 2001
+From: lucarin91 <l.rinaldi@arduino.cc>
+Date: Thu, 31 Dec 2026 17:34:53 +0100
+Subject: [PATCH 3/5] qdl: accept tar archives in --include
+
+Let -i take a tar archive, optionally with "::<subdir>", and look up
+the images referenced by program XMLs inside it.
+---
+ include/qdl.h                 |  5 +++
+ src/cli.c                     | 69 +++++++++++++++++++++++++++++++----
+ src/firehose.c                |  3 +-
+ src/firehose.h                | 10 +++++
+ src/program.c                 | 40 +++++++++++++++++++-
+ tests/test_cli.c              |  3 ++
+ tests/test_program_load_xml.c | 26 +++++++++++++
+ 7 files changed, 147 insertions(+), 9 deletions(-)
+
+diff --git a/include/qdl.h b/include/qdl.h
+index b775549..66b2372 100644
+--- a/include/qdl.h
++++ b/include/qdl.h
+@@ -225,8 +225,13 @@ const char *encode_storage_type(enum qdl_storage_type storage);
+ int decode_sahara_config(struct sahara_image *blob, struct sahara_image *images,
+ 			 struct contents_filter *contents_filter);
+ 
++struct qdl_archive;
++
++/* An --include directory, or @subdir (NULL for the root) of @archive */
+ struct qdl_incdir {
+ 	const char *path;
++	struct qdl_archive *archive;
++	char *subdir;
+ 	struct list_head node;
+ };
+ 
+diff --git a/src/cli.c b/src/cli.c
+index 82a85c3..a072726 100644
+--- a/src/cli.c
++++ b/src/cli.c
+@@ -8,10 +8,12 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
+ 
+ #include "qdl.h"
+ #include "oscompat.h"
+ #include "cli.h"
++#include "file.h"
+ #include "version.h"
+ 
+ /* Print one option or argument description, highlighting its @name */
+@@ -47,7 +49,8 @@ void print_usage(FILE *out)
+ 	usage_opt(out, " ", "-f, --allow-missing", "\t\tAllow skipping of missing files during flashing");
+ 	usage_opt(out, " ", "-s, --storage=T", "\t\tSet target storage type T: <emmc|nand|nvme|spinor|ufs>");
+ 	usage_opt(out, " ", "-l, --finalize-provisioning", "\tProvision the target storage");
+-	usage_opt(out, " ", "-i, --include=T", "\t\tAdd a folder T to search for files, may be repeated");
++	usage_opt(out, " ", "-i, --include=T", "\t\tAdd a folder T to search for files, may be repeated;");
++	fprintf(out, "                 \t\tT may be a tar archive, e.g. <image.tar.zst[::<subdir>]>\n");
+ 	usage_opt(out, " ", "-S, --serial=T",
+ 		  "\t\t\tSelect target by serial number T (e.g. <0AA94EFD>, case-insensitive)");
+ 	usage_opt(out, " ", "-u, --out-chunk-size=T", "\t\tOverride chunk size for transaction with T");
+@@ -82,17 +85,72 @@ void print_usage(FILE *out)
+ 		ux_style(out, UX_STYLE_HEADING), ux_style(out, UX_STYLE_RESET), ux_progname());
+ 	fprintf(out, "         %s flash contents.xml::ufs,spinor/safe_rtos\n", ux_progname());
+ 	fprintf(out, "         %s flash installer.zip::layout1/ufs\n", ux_progname());
++	fprintf(out, "         %s -i image.tar.zst::flash prog_firehose_ddr.elf rawprogram0.xml patch0.xml\n",
++		ux_progname());
+ }
+ 
+ void qdl_free_opts(struct qdl_opts *opts)
+ {
+ 	struct qdl_incdir *incdir, *next;
+ 
+-	list_for_each_entry_safe(incdir, next, &opts->incdirs, node)
++	list_for_each_entry_safe(incdir, next, &opts->incdirs, node) {
++		qdl_archive_put(incdir->archive);
++		free(incdir->subdir);
+ 		free(incdir);
++	}
+ 	list_init(&opts->incdirs);
+ }
+ 
++/* A directory, or an archive searched from its root or from "::<subdir>" */
++static struct qdl_incdir *qdl_parse_incdir(const char *arg)
++{
++	struct qdl_incdir *incdir;
++	char *specifier;
++	struct stat st;
++	char *path;
++	int ret;
++
++	incdir = calloc(1, sizeof(*incdir));
++	if (!incdir) {
++		ux_err("failed to allocate include directory\n");
++		return NULL;
++	}
++	incdir->path = arg;
++
++	ret = stat(arg, &st);
++	if (!ret && S_ISDIR(st.st_mode))
++		return incdir;
++	if (!strstr(arg, "::") && (ret || !S_ISREG(st.st_mode)))
++		return incdir;
++
++	path = qdl_split_specifier(arg, &specifier);
++	if (!path) {
++		ux_err("invalid include location \"%s\"\n", arg);
++		goto err_free;
++	}
++
++	if (specifier) {
++		incdir->subdir = strdup(specifier);
++		if (!incdir->subdir) {
++			ux_err("failed to allocate include directory\n");
++			free(path);
++			goto err_free;
++		}
++	}
++
++	ret = qdl_archive_open(path, &incdir->archive);
++	free(path);
++	if (ret)
++		goto err_free;
++
++	return incdir;
++
++err_free:
++	free(incdir->subdir);
++	free(incdir);
++	return NULL;
++}
++
+ /*
+  * qdl_take_color_option() - strip --color[=WHEN] from @argv and apply it
+  *
+@@ -210,12 +268,9 @@ int qdl_parse_args(int argc, char **argv, struct qdl_opts *opts)
+ 			opts->allow_missing = true;
+ 			break;
+ 		case 'i':
+-			incdir = calloc(1, sizeof(*incdir));
+-			if (!incdir) {
+-				ux_err("failed to allocate include directory\n");
++			incdir = qdl_parse_incdir(optarg);
++			if (!incdir)
+ 				return QDL_ARGS_ERROR;
+-			}
+-			incdir->path = optarg;
+ 			list_append(&opts->incdirs, &incdir->node);
+ 			break;
+ 		case 'l':
+diff --git a/src/firehose.c b/src/firehose.c
+index 7e49805..b2b3236 100644
+--- a/src/firehose.c
++++ b/src/firehose.c
+@@ -1117,7 +1117,7 @@ static int firehose_program(struct qdl_device *qdl, struct firehose_op *program)
+ 	if (!program->filename)
+ 		return 0;
+ 
+-	ret = qdl_file_open(program->zip, program->filename, &file);
++	ret = firehose_op_file_open(program, &file);
+ 	if (ret < 0) {
+ 		ux_err("unable to open %s\n", program->filename);
+ 		return -1;
+@@ -1866,6 +1866,7 @@ void firehose_free_ops(struct list_head *ops)
+ 	list_for_each_entry_safe(op, next, ops, node) {
+ 		list_del(&op->node);
+ 		qdl_zip_put(op->zip);
++		qdl_archive_put(op->archive);
+ 		free((void *)op->filename);
+ 		free((void *)op->label);
+ 		free((void *)op->start_sector);
+diff --git a/src/firehose.h b/src/firehose.h
+index 087452a..fc6a872 100644
+--- a/src/firehose.h
++++ b/src/firehose.h
+@@ -9,6 +9,7 @@
+ #include <stdint.h>
+ #include <sys/stat.h>
+ 
++#include "file.h"
+ #include "list.h"
+ #include "qdl.h"
+ #include "sha2.h"
+@@ -35,6 +36,7 @@ struct firehose_op {
+ 	/* program, read, patch */
+ 	unsigned int sector_size;
+ 	struct qdl_zip *zip;
++	struct qdl_archive *archive;
+ 	const char *filename;
+ 	const char *start_sector;
+ 
+@@ -71,4 +73,12 @@ struct firehose_op {
+ struct firehose_op *firehose_alloc_op(int type);
+ void firehose_free_ops(struct list_head *ops);
+ 
++static inline int firehose_op_file_open(struct firehose_op *op, struct qdl_file *file)
++{
++	if (op->archive)
++		return qdl_archive_file_open(op->archive, op->filename, file);
++
++	return qdl_file_open(op->zip, op->filename, file);
++}
++
+ #endif
+diff --git a/src/program.c b/src/program.c
+index 47696ae..339ee4e 100644
+--- a/src/program.c
++++ b/src/program.c
+@@ -143,6 +143,7 @@ static int program_load_sparse(struct list_head *ops, struct firehose_op *progra
+ 			program_sparse->pages_per_block = program->pages_per_block;
+ 			program_sparse->sector_size = program->sector_size;
+ 			program_sparse->file_offset = program->file_offset;
++			program_sparse->archive = qdl_archive_get(program->archive);
+ 			program_sparse->filename = strdup(program->filename);
+ 			program_sparse->label = program->label ? strdup(program->label) : NULL;
+ 			program_sparse->partition = program->partition;
+@@ -172,6 +173,35 @@ static int program_load_sparse(struct list_head *ops, struct firehose_op *progra
+ 	return 0;
+ }
+ 
++/* Returns 1 if the file of @program was found in the archive of @incdir */
++static int program_resolve_archive(struct firehose_op *program, struct qdl_incdir *incdir)
++{
++	char member[PATH_MAX];
++	char *resolved;
++	int ret;
++
++	if (incdir->subdir)
++		ret = snprintf(member, sizeof(member), "%s/%s", incdir->subdir, program->filename);
++	else
++		ret = snprintf(member, sizeof(member), "%s", program->filename);
++	if (ret < 0 || (size_t)ret >= sizeof(member))
++		return -ENAMETOOLONG;
++
++	ret = qdl_archive_lookup(incdir->archive, member);
++	if (ret <= 0)
++		return ret;
++
++	resolved = strdup(member);
++	if (!resolved)
++		return -ENOMEM;
++
++	free((void *)program->filename);
++	program->filename = resolved;
++	program->archive = qdl_archive_get(incdir->archive);
++
++	return 1;
++}
++
+ static int program_resolve_path(struct firehose_op *program, const char *program_file,
+ 				struct contents_filter *contents_filter, struct list_head *incdirs)
+ {
+@@ -203,6 +233,13 @@ static int program_resolve_path(struct firehose_op *program, const char *program
+ 
+ 	/* Look for the file in the include directories, first match wins */
+ 	list_for_each_entry(incdir, incdirs, node) {
++		if (incdir->archive) {
++			ret = program_resolve_archive(program, incdir);
++			if (ret)
++				return ret < 0 ? ret : 0;
++			continue;
++		}
++
+ 		snprintf(candidate, sizeof(candidate), "%s/%s", incdir->path, filename);
+ 		if (!access(candidate, F_OK)) {
+ 			resolved = strdup(candidate);
+@@ -280,7 +317,7 @@ static int load_program_tag(struct list_head *ops, xmlNode *node, bool is_nand,
+ 		if (ret < 0)
+ 			goto err_free_op;
+ 
+-		ret = qdl_file_open(zip, program->filename, &file);
++		ret = firehose_op_file_open(program, &file);
+ 		if (ret < 0) {
+ 			ux_info("unable to open %s", program->filename);
+ 			if (!allow_missing) {
+@@ -321,6 +358,7 @@ static int load_program_tag(struct list_head *ops, xmlNode *node, bool is_nand,
+ err_free_op:
+ 	qdl_file_close(&file);
+ 	qdl_zip_put(program->zip);
++	qdl_archive_put(program->archive);
+ 	free((void *)program->filename);
+ 	free((void *)program->label);
+ 	free((void *)program->start_sector);
+diff --git a/tests/test_cli.c b/tests/test_cli.c
+index 3c8b165..cdb8ac4 100644
+--- a/tests/test_cli.c
++++ b/tests/test_cli.c
+@@ -59,6 +59,9 @@ int qdl_file_open(struct qdl_zip *z, const char *f, struct qdl_file *file)
+ { (void)z; (void)f; (void)file; return -1; }
+ void *qdl_file_load(struct qdl_file *file, size_t *len) { (void)file; (void)len; return NULL; }
+ void qdl_file_close(struct qdl_file *file) { (void)file; }
++int qdl_archive_open(const char *f, struct qdl_archive **a)
++{ (void)f; *a = NULL; return -1; }
++void qdl_archive_put(struct qdl_archive *a) { (void)a; }
+ 
+ /*
+  * Copy a NULL-terminated argv template into a mutable array (getopt permutes
+diff --git a/tests/test_program_load_xml.c b/tests/test_program_load_xml.c
+index f1665cc..dc5ccce 100644
+--- a/tests/test_program_load_xml.c
++++ b/tests/test_program_load_xml.c
+@@ -139,6 +139,32 @@ void qdl_zip_put(struct qdl_zip *qzip)
+ 	(void)qzip;
+ }
+ 
++int qdl_archive_lookup(struct qdl_archive *archive, const char *member)
++{
++	(void)archive;
++	(void)member;
++	return 0;
++}
++
++struct qdl_archive *qdl_archive_get(struct qdl_archive *archive)
++{
++	return archive;
++}
++
++void qdl_archive_put(struct qdl_archive *archive)
++{
++	(void)archive;
++}
++
++int qdl_archive_file_open(struct qdl_archive *archive, const char *member,
++			  struct qdl_file *file)
++{
++	(void)archive;
++	(void)member;
++	(void)file;
++	return -1;
++}
++
+ int sparse_header_parse(struct qdl_file *file, sparse_header_t *sparse_header)
+ {
+ 	(void)file;
+-- 
+2.56.1
+
+
+From 0aa720fa3be3f2e4b854b19a112b78d2293ceb9e Mon Sep 17 00:00:00 2001
+From: lucarin91 <l.rinaldi@arduino.cc>
+Date: Thu, 31 Dec 2026 17:36:11 +0100
+Subject: [PATCH 4/5] firehose: prepare the image data before sending <program>
+
+Reaching the data in a compressed archive can take a while, do it
+before the device starts waiting for it.
+---
+ src/file.c           | 15 +++++++++++++++
+ src/file.h           |  2 ++
+ src/file_archive.c   |  5 +++++
+ src/file_noarchive.c |  7 +++++++
+ src/firehose.c       | 12 ++++++++++++
+ 5 files changed, 41 insertions(+)
+
+diff --git a/src/file.c b/src/file.c
+index b0d8f3f..9d21cfa 100644
+--- a/src/file.c
++++ b/src/file.c
+@@ -178,3 +178,18 @@ off_t qdl_file_seek(struct qdl_file *file, off_t offset, int whence)
+ 
+ 	return -1;
+ }
++
++/*
++ * Seek to @offset and get the data there ready to be read, as reaching it
++ * may take a while in a compressed archive.
++ */
++int qdl_file_prepare_read(struct qdl_file *file, off_t offset)
++{
++	if (qdl_file_seek(file, offset, SEEK_SET) < 0)
++		return -1;
++
++	if (file->type == QDL_FILE_TYPE_ARCHIVE)
++		return qdl_archive_file_prepare(file);
++
++	return 0;
++}
+diff --git a/src/file.h b/src/file.h
+index 24fe6fa..ac6928e 100644
+--- a/src/file.h
++++ b/src/file.h
+@@ -45,6 +45,7 @@ size_t qdl_file_getsize(struct qdl_file *file);
+ ssize_t qdl_file_read(struct qdl_file *file, void *buf, size_t len);
+ ssize_t qdl_file_read_exact(struct qdl_file *file, void *buf, size_t len);
+ off_t qdl_file_seek(struct qdl_file *file, off_t offset, int whence);
++int qdl_file_prepare_read(struct qdl_file *file, off_t offset);
+ 
+ /*
+  * Implemented by file_zip.c, backed by libzip. Builds without
+@@ -75,6 +76,7 @@ int qdl_archive_lookup(struct qdl_archive *archive, const char *member);
+ int qdl_archive_file_open(struct qdl_archive *archive, const char *member, struct qdl_file *file);
+ ssize_t qdl_archive_file_read(struct qdl_file *file, void *buf, size_t len);
+ off_t qdl_archive_file_seek(struct qdl_file *file, off_t offset, int whence);
++int qdl_archive_file_prepare(struct qdl_file *file);
+ void qdl_archive_file_close(struct qdl_file *file);
+ 
+ #endif
+diff --git a/src/file_archive.c b/src/file_archive.c
+index bcdbf09..a09f612 100644
+--- a/src/file_archive.c
++++ b/src/file_archive.c
+@@ -354,6 +354,11 @@ off_t qdl_archive_file_seek(struct qdl_file *file, off_t offset, int whence)
+ 	return (off_t)pos;
+ }
+ 
++int qdl_archive_file_prepare(struct qdl_file *file)
++{
++	return qdl_archive_file_stream_seek(file);
++}
++
+ void qdl_archive_file_close(struct qdl_file *file)
+ {
+ 	qdl_archive_file_stream_close(file);
+diff --git a/src/file_noarchive.c b/src/file_noarchive.c
+index 80f103c..353eb4b 100644
+--- a/src/file_noarchive.c
++++ b/src/file_noarchive.c
+@@ -65,6 +65,13 @@ off_t qdl_archive_file_seek(struct qdl_file *file, off_t offset, int whence)
+ 	return -1;
+ }
+ 
++int qdl_archive_file_prepare(struct qdl_file *file)
++{
++	(void)file;
++
++	return -1;
++}
++
+ void qdl_archive_file_close(struct qdl_file *file)
+ {
+ 	(void)file;
+diff --git a/src/firehose.c b/src/firehose.c
+index b2b3236..166eeab 100644
+--- a/src/firehose.c
++++ b/src/firehose.c
+@@ -1156,6 +1156,18 @@ static int firehose_program(struct qdl_device *qdl, struct firehose_op *program)
+ 		return ret;
+ 	}
+ 
++	/* Have the data ready before the device starts waiting for it */
++	ret = 0;
++	if (!program->sparse)
++		ret = qdl_file_prepare_read(&file, (off_t)program->file_offset * sector_size);
++	else if (program->sparse_chunk_type == CHUNK_TYPE_RAW)
++		ret = qdl_file_prepare_read(&file, program->sparse_offset);
++	if (ret < 0) {
++		ux_err("unable to read %s\n", program->filename);
++		free(buf);
++		goto err_close_fd;
++	}
++
+ 	doc = xmlNewDoc((xmlChar *)"1.0");
+ 	root = xmlNewNode(NULL, (xmlChar *)"data");
+ 	xmlDocSetRootElement(doc, root);
+-- 
+2.56.1
+
+
+From 238baf0560f218bcf8acb73c6f3c85e842b2e8dd Mon Sep 17 00:00:00 2001
+From: lucarin91 <l.rinaldi@arduino.cc>
+Date: Thu, 31 Dec 2026 17:39:20 +0100
+Subject: [PATCH 5/5] README: document flashing from tar archives
+
+Describe -i with archives, the archive-container option and the
+libarchive build dependency.
+---
+ README.md | 42 +++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 37 insertions(+), 5 deletions(-)
+
+diff --git a/README.md b/README.md
+index 6aa1fe2..63c5754 100644
+--- a/README.md
++++ b/README.md
+@@ -58,8 +58,8 @@ brew install qdl
+ ### Linux
+ 
+ ```bash
+-sudo apt install libxml2-dev libusb-1.0-0-dev libzip-dev libcmocka-dev \
+-    meson ninja-build help2man
++sudo apt install libxml2-dev libusb-1.0-0-dev libzip-dev libarchive-dev \
++    libcmocka-dev meson ninja-build help2man
+ meson setup build
+ meson compile -C build
+ ```
+@@ -69,7 +69,8 @@ meson compile -C build
+ For Homebrew users:
+ 
+ ```bash
+-brew install libxml2 libusb libzip cmocka meson ninja help2man
++brew install libxml2 libusb libzip libarchive cmocka meson ninja help2man
++export PKG_CONFIG_PATH="$(brew --prefix libarchive)/lib/pkgconfig"
+ meson setup build
+ meson compile -C build
+ ```
+@@ -77,7 +78,7 @@ meson compile -C build
+ For MacPorts users:
+ 
+ ```bash
+-sudo port install libxml2 libusb libzip cmocka meson ninja help2man
++sudo port install libxml2 libusb libzip libarchive cmocka meson ninja help2man
+ meson setup build
+ meson compile -C build
+ ```
+@@ -98,6 +99,7 @@ pacman -S mingw-w64-x86_64-ninja
+ pacman -S mingw-w64-x86_64-libusb
+ pacman -S mingw-w64-x86_64-libxml2
+ pacman -S mingw-w64-x86_64-libzip
++pacman -S mingw-w64-x86_64-libarchive
+ pacman -S mingw-w64-x86_64-cmocka
+ ```
+ 
+@@ -122,6 +124,11 @@ Optional parts of QDL are controlled by meson feature options
+   meson setup build -Dzip-container=disabled
+   ```
+ 
++- `archive-container` (default `auto`) - reading the images referenced by
++  the XML files from tar archives given to `--include`. Requires
++  libarchive; pass `-Darchive-container=enabled` to make a missing libarchive
++  a configure error.
++
+ - `tests` (default `auto`) - the cmocka-based unit test suite. When cmocka
+   is not installed the unit tests are silently skipped; pass
+   `-Dtests=enabled` to make a missing cmocka a configure error.
+@@ -187,7 +194,8 @@ Other options that commonly matter when flashing:
+   several devices of the same type.
+ - `--include=DIR` adds a folder to search for the images referenced by the
+   XML files, and `--allow-missing` skips images that cannot be found instead
+-  of aborting.
++  of aborting. See [Flashing from an archive](#flashing-from-an-archive) for
++  reading the images straight out of an archive.
+ - `--skipblock=sha256` asks the device for a SHA256 digest of each region
+   about to be written and skips regions whose contents already match, which
+   makes reflashing an unchanged build much faster.
+@@ -236,6 +244,30 @@ flavors, a `::specifier` suffix selects what to flash. The selector syntax
+ and the `create-zip` subcommand that produces installer packages are
+ described in [docs/installer-packages.md](docs/installer-packages.md).
+ 
++### Flashing from an archive
++
++`--include` also accepts a tar archive, either uncompressed or compressed
++with gzip, bzip2, xz or zstd (`.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`,
++`.tar.zst`), optionally followed by `::<subdir>` to search a folder inside
++it. The images referenced by the XML files are then read from the archive
++while flashing, without extracting it to disk:
++
++```bash
++qdl -i image.tar.zst::flash prog_firehose_ddr.elf rawprogram0.xml patch0.xml
++```
++
++Only the programmer and the XML files need to be on disk, which allows
++adjusting them, or providing a modified image under a different name, without
++unpacking the whole build. Like folders, archives are searched in the order
++given, before the folder holding the XML file.
++
++Compressed archives cannot be seeked: the archive is indexed with one pass
++over it on first use, and each image is then decompressed from the start of
++the archive up to its end as it is flashed. This is efficient for raw images,
++but sparse images and `--skipblock` seek within an image and are much slower
++when read from a compressed archive. This requires QDL to be built with
++libarchive, see the `archive-container` build option.
++
+ ### Flash simulation (dry run)
+ 
+ Use the `--dry-run` option to run QDL without connecting to or flashing any
+-- 
+2.56.1
+

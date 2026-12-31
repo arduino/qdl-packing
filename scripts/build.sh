@@ -3,7 +3,7 @@
 #
 # Usage: build.sh <qdl-source-dir> <work-dir>
 #
-# The script downloads and builds zlib, libusb, libxml2 and libzip as static libraries
+# The script downloads and builds zlib, libusb, libxml2, libzip, zstd and libarchive as static libraries
 # in <work-dir>/deps, then builds qdl in <work-dir>/qdl-build.
 # On Windows (MSYS2) the static zlib from the MSYS2 environment is used.
 #
@@ -22,6 +22,10 @@ LIBXML2_VERSION=2.15.4
 LIBXML2_SHA256=98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821
 LIBZIP_VERSION=1.12.1
 LIBZIP_SHA256=c40062022a1963c80573d48f6070792297cecd7c6bffe3aefcac0d8b9bee8913
+ZSTD_VERSION=1.6.0
+ZSTD_SHA256=2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
+LIBARCHIVE_VERSION=3.8.12
+LIBARCHIVE_SHA256=eee4c0cd98fd69ca77fa1d8aaca8fc5ecbb93551f3f577ab4fa81cee86faa950
 
 if [ $# -ne 2 ]; then
   echo "Usage: $0 <qdl-source-dir> <work-dir>" >&2
@@ -64,19 +68,22 @@ sha256() {
   fi
 }
 
-# fetch <url> <sha256>: download, verify and extract a source tarball in $SRC_DIR.
+# fetch <url> <sha256> [tar-args...]: download, verify and extract a source tarball in $SRC_DIR.
 fetch() {
-  archive=$(basename "$1")
+  url="$1"
+  sum="$2"
+  shift 2
+  archive=$(basename "$url")
   (
     # Use relative paths: tar reads "C:/..." as a remote host.
     cd "$SRC_DIR"
-    curl -fsSL --retry 3 -o "$archive" "$1"
+    curl -fsSL --retry 3 -o "$archive" "$url"
     actual=$(sha256 "$archive")
-    if [ "$actual" != "$2" ]; then
-      echo "Checksum mismatch for $archive: expected $2, got $actual" >&2
+    if [ "$actual" != "$sum" ]; then
+      echo "Checksum mismatch for $archive: expected $sum, got $actual" >&2
       exit 1
     fi
-    tar -xf "$archive"
+    tar -xf "$archive" "$@"
   )
 }
 
@@ -149,10 +156,63 @@ cmake_build "$SRC_DIR/libzip-$LIBZIP_VERSION" \
   -DBUILD_EXAMPLES=OFF \
   -DBUILD_DOC=OFF
 
+# The tests contain symlinks, which tar cannot create on Windows.
+fetch "https://github.com/facebook/zstd/releases/download/v$ZSTD_VERSION/zstd-$ZSTD_VERSION.tar.gz" "$ZSTD_SHA256" \
+  --exclude="zstd-$ZSTD_VERSION/tests"
+cmake_build "$SRC_DIR/zstd-$ZSTD_VERSION/build/cmake" \
+  -DZSTD_BUILD_STATIC=ON \
+  -DZSTD_BUILD_SHARED=OFF \
+  -DZSTD_BUILD_PROGRAMS=OFF \
+  -DZSTD_BUILD_TESTS=OFF \
+  -DZSTD_MULTITHREAD_SUPPORT=OFF \
+  -DZSTD_LEGACY_SUPPORT=OFF
+
+# Only the tar reader with gzip (zlib) and zstd decompression is used by qdl.
+# On Windows, point it to the static zlib, otherwise it builds against the zlib DLL.
+ZLIB_ARGS=""
+if [ "$HOST_OS" = windows ]; then
+  ZLIB_ARGS="-DZLIB_LIBRARY=$(cygpath -m "$MINGW_PREFIX/lib/libz.a")"
+fi
+fetch "https://github.com/libarchive/libarchive/releases/download/v$LIBARCHIVE_VERSION/libarchive-$LIBARCHIVE_VERSION.tar.xz" "$LIBARCHIVE_SHA256"
+# shellcheck disable=SC2086
+cmake_build "$SRC_DIR/libarchive-$LIBARCHIVE_VERSION" $ZLIB_ARGS \
+  -DENABLE_ZLIB=ON \
+  -DENABLE_ZSTD=ON \
+  -DENABLE_BZip2=OFF \
+  -DENABLE_LZMA=OFF \
+  -DENABLE_LZ4=OFF \
+  -DENABLE_LZO=OFF \
+  -DENABLE_LIBB2=OFF \
+  -DENABLE_MBEDTLS=OFF \
+  -DENABLE_NETTLE=OFF \
+  -DENABLE_OPENSSL=OFF \
+  -DENABLE_MD=OFF \
+  -DENABLE_CNG=OFF \
+  -DENABLE_LIBXML2=OFF \
+  -DENABLE_BSDXML=OFF \
+  -DENABLE_EXPAT=OFF \
+  -DENABLE_WIN32_XMLLITE=OFF \
+  -DENABLE_PCREPOSIX=OFF \
+  -DENABLE_PCRE2POSIX=OFF \
+  -DENABLE_LIBGCC=OFF \
+  -DENABLE_ICONV=OFF \
+  -DENABLE_ACL=OFF \
+  -DENABLE_XATTR=OFF \
+  -DENABLE_TAR=OFF \
+  -DENABLE_CPIO=OFF \
+  -DENABLE_CAT=OFF \
+  -DENABLE_UNZIP=OFF \
+  -DENABLE_TEST=OFF
+
 LINK_ARGS=""
+C_ARGS=""
 if [ "$HOST_OS" != macos ]; then
   # macOS does not support fully static executables: there, only system libraries stay dynamic.
   LINK_ARGS="-static"
+fi
+if [ "$HOST_OS" = windows ]; then
+  # Without it, archive.h declares the libarchive functions as imported from a DLL.
+  C_ARGS="-DLIBARCHIVE_STATIC"
 fi
 
 meson setup "$QDL_BUILD" "$QDL_SRC" \
@@ -160,8 +220,10 @@ meson setup "$QDL_BUILD" "$QDL_SRC" \
   -Doptimization=2 \
   -Dstrip=true \
   -Dprefer_static=true \
+  -Dc_args="$C_ARGS" \
   -Dc_link_args="$LINK_ARGS" \
   -Dzip-container=enabled \
+  -Darchive-container=enabled \
   -Dtests=disabled \
   -Dnbdkit=disabled \
   -Dudev=disabled \
